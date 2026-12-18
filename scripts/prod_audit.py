@@ -278,6 +278,63 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
             f"workspace_id={ws_b_id} (key masked)",
         )
 
+        # Upload pricing KB document strictly inside WS-A and verify isolation from WS-B & default
+        kb_doc_name = "pricing_playbook.md"
+        t0 = time.perf_counter()
+        kb_create_res = client.post(
+            "/knowledge-base/docs",
+            headers=ws_a_headers,
+            json={
+                "filename": kb_doc_name,
+                "content": (
+                    "# Enterprise Onboarding & Pricing\n"
+                    "Our Enterprise Onboarding Pipeline starts at $20,000 for a 4-week rollout, "
+                    "including FastAPI intake automation, discovery calls, and SLA support.\n"
+                ),
+            },
+            timeout=20.0,
+        )
+        kb_create_ms = _ms(t0)
+        t0 = time.perf_counter()
+        kb_a_list = client.get("/knowledge-base/docs", headers=ws_a_headers, timeout=20.0)
+        kb_b_list = client.get("/knowledge-base/docs", headers=ws_b_headers, timeout=20.0)
+        kb_def_list = client.get("/knowledge-base/docs", headers=default_headers, timeout=20.0)
+        kb_list_ms = _ms(t0)
+
+        a_files = (
+            [d.get("filename") for d in kb_a_list.json().get("items", [])]
+            if kb_a_list.status_code == 200
+            else []
+        )
+        b_files = (
+            [d.get("filename") for d in kb_b_list.json().get("items", [])]
+            if kb_b_list.status_code == 200
+            else []
+        )
+        def_files = (
+            [d.get("filename") for d in kb_def_list.json().get("items", [])]
+            if kb_def_list.status_code == 200
+            else []
+        )
+        kb_ok = (
+            kb_create_res.status_code == 201
+            and kb_a_list.status_code == 200
+            and kb_b_list.status_code == 200
+            and kb_def_list.status_code == 200
+            and kb_doc_name in a_files
+            and kb_doc_name not in b_files
+            and kb_doc_name not in def_files
+        )
+        _record(
+            results,
+            "4. Multi-Tenant E2E",
+            "KB doc upload & tenant isolation",
+            kb_ok,
+            f"{kb_create_res.status_code}/{kb_a_list.status_code}",
+            round(kb_create_ms + kb_list_ms, 1),
+            f"ws_a_docs={a_files}, ws_b_docs={len(b_files)}, default_has_ws_a={kb_doc_name in def_files}",
+        )
+
         # CORS preflight on /w/{ws_a}/intake
         t0 = time.perf_counter()
         opt_res = client.options(

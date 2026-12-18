@@ -1160,7 +1160,7 @@ def create_app(
         kb: KnowledgeBaseIndex | None = request.app.state.kb_index
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
-        return kb.reindex(workspace_id=_ws(request))
+        return kb.reindex(workspace_id=_ws(request), sync_from_disk=False)
 
     @fastapi_app.get(
         "/knowledge-base/docs",

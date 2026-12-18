@@ -136,78 +136,84 @@ class KnowledgeBaseIndex:
         if self._owns_repo:
             self._repo.close()
 
-    def _kb_dir_for_workspace(self, workspace_id: str = "default") -> Path:
+    def _validate_workspace_id(self, workspace_id: str = "default") -> str:
         cleaned = (workspace_id or "default").strip()
         if not _VALID_WORKSPACE_RE.match(cleaned):
             raise ValueError("Invalid workspace_id for knowledge base access")
-        if cleaned == "default":
-            return self.kb_dir
-        base = self.kb_dir.resolve()
-        ws_dir = (base / "_workspaces" / cleaned).resolve()
-        if ws_dir.parent.parent != base or ws_dir.name != cleaned:
-            raise ValueError("Invalid workspace knowledge base path")
-        return ws_dir
+        return cleaned
+
+    def _sync_default_disk_to_kb_docs(self) -> None:
+        """Mirror top-level/nested Markdown files from self.kb_dir into 'default' kb_docs."""
+        if not self.kb_dir.is_dir():
+            return
+        existing = {doc.filename: doc for doc in self._repo.list_kb_docs("default")}
+        disk_files: set[str] = set()
+        for md_path in sorted(self.kb_dir.glob("**/*.md")):
+            rel_parts = md_path.relative_to(self.kb_dir).parts
+            if "_workspaces" in rel_parts:
+                continue
+            rel_path = md_path.relative_to(self.kb_dir).as_posix()
+            disk_files.add(rel_path)
+            raw = md_path.read_text(encoding="utf-8")
+            stat = md_path.stat()
+            mtime_iso = to_utc_iso(datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc))
+            prev = existing.get(rel_path)
+            if prev is None or prev.content != raw:
+                self._repo.upsert_kb_doc(
+                    rel_path,
+                    raw,
+                    workspace_id="default",
+                    updated_at=mtime_iso,
+                    mark_db_managed=False,
+                )
+        for stale_name in set(existing.keys()) - disk_files:
+            self._repo.delete_kb_doc(stale_name, workspace_id="default", mark_db_managed=False)
 
     def ensure_indexed(self, workspace_id: str = "default") -> ReindexResponse | None:
-        """Automatically index workspace KB directory on startup if kb_chunks is empty."""
-        target_dir = self._kb_dir_for_workspace(workspace_id)
-        count = self._repo.count_kb_chunks(workspace_id=workspace_id)
-        if count == 0 and target_dir.is_dir():
-            return self.reindex(workspace_id=workspace_id)
+        """Seed bundled Markdown docs into 'default' kb_docs when empty and ensure chunks are indexed."""
+        ws = self._validate_workspace_id(workspace_id)
+        if ws == "default":
+            if not self._repo.list_kb_docs("default") and not self._repo.is_kb_db_managed("default"):
+                self._sync_default_disk_to_kb_docs()
+        count = self._repo.count_kb_chunks(workspace_id=ws)
+        if count == 0 and self._repo.list_kb_docs(ws):
+            return self.reindex(workspace_id=ws, sync_from_disk=False)
         return None
 
-    def _resolve_safe_doc_path(
-        self,
-        filename: str,
-        workspace_id: str = "default",
-    ) -> tuple[str, Path]:
-        """Validate strict `^[a-zA-Z0-9_-]+\\.md$` filename and workspace kb_dir containment."""
+    def _validate_doc_filename(self, filename: str, workspace_id: str = "default") -> tuple[str, str]:
+        """Validate strict `^[a-zA-Z0-9_-]+\\.md$` filename and workspace_id."""
+        ws = self._validate_workspace_id(workspace_id)
         cleaned = (filename or "").strip()
         if not _VALID_DOC_FILENAME_RE.match(cleaned):
             raise ValueError(
                 "Invalid KB filename: must match ^[a-zA-Z0-9_-]+\\.md$ (e.g. pricing_guide.md)"
             )
-        base_dir = self._kb_dir_for_workspace(workspace_id).resolve()
-        target = (base_dir / cleaned).resolve()
-        if target.parent != base_dir or target.name != cleaned:
+        if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
             raise ValueError("Path traversal is not permitted in KB filenames")
-        return cleaned, target
+        return ws, cleaned
 
     def list_docs(self, workspace_id: str = "default") -> KBDocListResponse:
-        """List editable Markdown files in the workspace's KB directory."""
-        target_dir = self._kb_dir_for_workspace(workspace_id)
-        items: list[KBDocSummary] = []
-        if target_dir.is_dir():
-            for md_path in sorted(target_dir.iterdir(), key=lambda p: p.name.lower()):
-                if not md_path.is_file() or not _VALID_DOC_FILENAME_RE.match(md_path.name):
-                    continue
-                stat = md_path.stat()
-                text = md_path.read_text(encoding="utf-8")
-                updated = to_utc_iso(datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc))
-                preview = " ".join(text.strip().splitlines()[:3])[:160]
-                items.append(
-                    KBDocSummary(
-                        filename=md_path.name,
-                        size_bytes=stat.st_size,
-                        updated_at=updated,
-                        preview=preview,
-                    )
-                )
+        """List persisted Markdown KB documents for a workspace."""
+        ws = self._validate_workspace_id(workspace_id)
+        docs = self._repo.list_kb_docs(workspace_id=ws)
+        items = [
+            KBDocSummary(
+                filename=doc.filename,
+                size_bytes=doc.size_bytes,
+                updated_at=doc.updated_at,
+                preview=" ".join(doc.content.strip().splitlines()[:3])[:160],
+            )
+            for doc in docs
+        ]
         return KBDocListResponse(items=items, total=len(items))
 
     def get_doc(self, filename: str, workspace_id: str = "default") -> KBDocDetail:
-        """Read a single Markdown KB document safely within a workspace."""
-        cleaned, target = self._resolve_safe_doc_path(filename, workspace_id=workspace_id)
-        if not target.is_file():
+        """Read a single Markdown KB document cleanly from repository storage."""
+        ws, cleaned = self._validate_doc_filename(filename, workspace_id=workspace_id)
+        doc = self._repo.get_kb_doc(cleaned, workspace_id=ws)
+        if doc is None:
             raise FileNotFoundError(f"KB document '{cleaned}' not found")
-        stat = target.stat()
-        updated = to_utc_iso(datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc))
-        return KBDocDetail(
-            filename=cleaned,
-            content=target.read_text(encoding="utf-8"),
-            size_bytes=stat.st_size,
-            updated_at=updated,
-        )
+        return doc
 
     def create_doc(
         self,
@@ -215,17 +221,13 @@ class KnowledgeBaseIndex:
         content: str,
         workspace_id: str = "default",
     ) -> KBDocMutationResponse:
-        """Create a new Markdown KB document and automatically reindex."""
-        cleaned, target = self._resolve_safe_doc_path(filename, workspace_id=workspace_id)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
+        """Create a new Markdown KB document in DB and automatically reindex."""
+        ws, cleaned = self._validate_doc_filename(filename, workspace_id=workspace_id)
+        if self._repo.get_kb_doc(cleaned, workspace_id=ws) is not None:
             raise FileExistsError(f"KB document '{cleaned}' already exists")
-        target.write_text(content, encoding="utf-8")
-        reindex_res = self.reindex(workspace_id=workspace_id)
-        return KBDocMutationResponse(
-            doc=self.get_doc(cleaned, workspace_id=workspace_id),
-            reindex=reindex_res,
-        )
+        saved = self._repo.upsert_kb_doc(cleaned, content, workspace_id=ws, mark_db_managed=True)
+        reindex_res = self.reindex(workspace_id=ws, sync_from_disk=False)
+        return KBDocMutationResponse(doc=saved, reindex=reindex_res)
 
     def upsert_doc(
         self,
@@ -233,46 +235,54 @@ class KnowledgeBaseIndex:
         content: str,
         workspace_id: str = "default",
     ) -> KBDocMutationResponse:
-        """Create or overwrite a Markdown KB document and automatically reindex."""
-        cleaned, target = self._resolve_safe_doc_path(filename, workspace_id=workspace_id)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        reindex_res = self.reindex(workspace_id=workspace_id)
-        return KBDocMutationResponse(
-            doc=self.get_doc(cleaned, workspace_id=workspace_id),
-            reindex=reindex_res,
-        )
+        """Create or overwrite a Markdown KB document in DB and automatically reindex."""
+        ws, cleaned = self._validate_doc_filename(filename, workspace_id=workspace_id)
+        saved = self._repo.upsert_kb_doc(cleaned, content, workspace_id=ws, mark_db_managed=True)
+        reindex_res = self.reindex(workspace_id=ws, sync_from_disk=False)
+        return KBDocMutationResponse(doc=saved, reindex=reindex_res)
 
     def delete_doc(self, filename: str, workspace_id: str = "default") -> KBDocDeleteResponse:
-        """Delete a Markdown KB document and automatically reindex."""
-        cleaned, target = self._resolve_safe_doc_path(filename, workspace_id=workspace_id)
-        if not target.is_file():
+        """Delete a Markdown KB document from DB and automatically reindex."""
+        ws, cleaned = self._validate_doc_filename(filename, workspace_id=workspace_id)
+        deleted = self._repo.delete_kb_doc(cleaned, workspace_id=ws, mark_db_managed=True)
+        if not deleted:
             raise FileNotFoundError(f"KB document '{cleaned}' not found")
-        target.unlink()
-        reindex_res = self.reindex(workspace_id=workspace_id)
+        reindex_res = self.reindex(workspace_id=ws, sync_from_disk=False)
         return KBDocDeleteResponse(deleted=cleaned, reindex=reindex_res)
 
-    def reindex(self, workspace_id: str = "default") -> ReindexResponse:
+    def reindex(
+        self,
+        workspace_id: str = "default",
+        *,
+        sync_from_disk: bool | None = None,
+    ) -> ReindexResponse:
         """
-        Idempotently scan Markdown files in workspace KB dir and sync changed/added/deleted chunks.
+        Idempotently index Markdown KB documents from repository storage (`kb_docs`).
+
+        For 'default' before any DB-backed doc CRUD occurs, also mirrors disk `.md` files
+        when sync_from_disk is True or unset.
         """
-        target_dir = self._kb_dir_for_workspace(workspace_id)
+        ws = self._validate_workspace_id(workspace_id)
+        should_sync_disk = (
+            sync_from_disk
+            if sync_from_disk is not None
+            else (ws == "default" and not self._repo.is_kb_db_managed("default"))
+        )
+        if ws == "default" and should_sync_disk:
+            self._sync_default_disk_to_kb_docs()
+
+        docs = self._repo.list_kb_docs(workspace_id=ws)
         desired_rows: list[tuple[str, str, str, str]] = []
         source_files: list[str] = []
-
-        if target_dir.is_dir():
-            for md_path in sorted(target_dir.glob("**/*.md")):
-                rel_parts = md_path.relative_to(target_dir).parts
-                if "_workspaces" in rel_parts:
-                    continue
-                rel_path = md_path.relative_to(target_dir).as_posix()
-                source_files.append(rel_path)
-                raw = md_path.read_text(encoding="utf-8")
-                for section_title, content, content_hash in chunk_markdown_document(rel_path, raw):
-                    desired_rows.append((rel_path, section_title, content, content_hash))
+        for doc in docs:
+            source_files.append(doc.filename)
+            for section_title, content, content_hash in chunk_markdown_document(
+                doc.filename, doc.content
+            ):
+                desired_rows.append((doc.filename, section_title, content, content_hash))
 
         return self._repo.sync_kb_chunks(
-            workspace_id=workspace_id,
+            workspace_id=ws,
             desired_rows=desired_rows,
             source_files=source_files,
         )

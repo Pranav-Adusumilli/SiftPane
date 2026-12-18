@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -366,4 +367,141 @@ def test_public_sandbox_readonly_and_workspace_signup_flags(tmp_path: Path) -> N
     # Verify UI helper handles read-only 403 message explicitly
     app_js = (ROOT_DIR / "app" / "ui" / "app.js").read_text(encoding="utf-8")
     assert "Public sandbox is read-only" in app_js
+
+
+def test_stateless_db_backed_kb_docs_survive_disk_wipe_and_stay_isolated(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "stateless_kb.db")
+    kb_boot1 = tmp_path / "kb_boot1"
+    shutil.copytree(KB_DIR, kb_boot1)
+
+    app_1 = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=db_file,
+            knowledge_base_dir=str(kb_boot1),
+            async_intake_enabled=False,
+        ),
+        start_worker=False,
+    )
+    with TestClient(app_1) as c1:
+        # 1. 'default' seeds 3 bundled docs into kb_docs on startup
+        def_docs_1 = c1.get("/knowledge-base/docs")
+        assert def_docs_1.status_code == 200
+        assert def_docs_1.json()["total"] == 3
+
+        # 2. Edit a 'default' doc via DB API (must not alter file on disk or create _workspaces dir)
+        orig_disk_faq = (kb_boot1 / "onboarding_faq.md").read_text(encoding="utf-8")
+        put_def = c1.put(
+            "/knowledge-base/docs/onboarding_faq.md",
+            json={"content": orig_disk_faq + "\n\n## Render Stateless Rule\nAlways persist KB docs in DB.\n"},
+        )
+        assert put_def.status_code == 200
+
+        # 3. Create WS-A and WS-B, upload pricing doc strictly inside WS-A
+        ws_a = c1.post("/workspaces", json={"name": "Stateless Tenant A"}).json()
+        ws_b = c1.post("/workspaces", json={"name": "Stateless Tenant B"}).json()
+        h_a = {"X-API-Key": ws_a["api_key"], "X-Workspace-Id": ws_a["workspace_id"]}
+        h_b = {"X-API-Key": ws_b["api_key"], "X-Workspace-Id": ws_b["workspace_id"]}
+
+        up_a = c1.post(
+            "/knowledge-base/docs",
+            headers=h_a,
+            json={
+                "filename": "ws_a_pricing.md",
+                "content": "# Enterprise Pricing Tier\nCustom FastAPI pipeline tier starts at $25,000.\n",
+            },
+        )
+        assert up_a.status_code == 201
+        assert [d["filename"] for d in c1.get("/knowledge-base/docs", headers=h_a).json()["items"]] == [
+            "ws_a_pricing.md"
+        ]
+        assert c1.get("/knowledge-base/docs", headers=h_b).json()["total"] == 0
+        assert "ws_a_pricing.md" not in [
+            d["filename"] for d in c1.get("/knowledge-base/docs").json()["items"]
+        ]
+
+        # Ensure tenant KB docs were NOT written to container disk
+        assert not (kb_boot1 / "_workspaces").exists()
+        assert (kb_boot1 / "onboarding_faq.md").read_text(encoding="utf-8") == orig_disk_faq
+
+    # Simulate container restart with wiped ephemeral disk + empty kb_dir
+    shutil.rmtree(kb_boot1)
+    empty_kb_dir = tmp_path / "kb_boot2_ephemeral_gone"
+
+    app_2 = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=db_file,
+            knowledge_base_dir=str(empty_kb_dir),
+            async_intake_enabled=False,
+        ),
+        start_worker=False,
+    )
+    with TestClient(app_2) as c2:
+        # DB-edited 'default' doc & chunks survive restart + reindex without drift
+        faq_after = c2.get("/knowledge-base/docs/onboarding_faq.md")
+        assert faq_after.status_code == 200
+        assert "Always persist KB docs in DB." in faq_after.json()["content"]
+        reidx_def = c2.post("/knowledge-base/reindex")
+        assert reidx_def.status_code == 200
+        assert reidx_def.json()["removed"] == 0
+
+        # WS-A doc survives container restart, reindexes cleanly, and gets cited on new inquiry
+        assert [d["filename"] for d in c2.get("/knowledge-base/docs", headers=h_a).json()["items"]] == [
+            "ws_a_pricing.md"
+        ]
+        doc_a = c2.get("/knowledge-base/docs/ws_a_pricing.md", headers=h_a)
+        assert doc_a.status_code == 200
+        assert "$25,000" in doc_a.json()["content"]
+
+        reidx_a = c2.post("/knowledge-base/reindex", headers=h_a)
+        assert reidx_a.status_code == 200
+        assert reidx_a.json()["total_chunks"] >= 1
+        assert reidx_a.json()["removed"] == 0
+
+        lead_a = c2.post(
+            f"/w/{ws_a['workspace_id']}/intake?sync=true",
+            json={
+                "source": "embed_widget",
+                "external_id": "stateless_lead_1",
+                "sender_name": "Priya",
+                "sender_email": "priya@corp.io",
+                "subject": "Enterprise Pricing Tier ($25,000)",
+                "body": "Share details on Custom FastAPI Enterprise Pricing Tier.",
+            },
+        )
+        assert lead_a.status_code == 200
+        citations = lead_a.json()["event"]["context_used"]["kb_citations"]
+        assert any("ws_a_pricing.md" in cite for cite in citations)
+
+        # WS-B still sees 0 KB docs
+        assert c2.get("/knowledge-base/docs", headers=h_b).json()["total"] == 0
+
+    # Upgrade migration case: pre-existing kb_chunks without kb_docs still seeds 'default' kb_docs on boot
+    upgrade_db = str(tmp_path / "legacy_chunks.db")
+    repo = SQLiteEventRepository(upgrade_db)
+    try:
+        repo.sync_kb_chunks(
+            workspace_id="default",
+            desired_rows=[("pricing_and_packages.md", "Tiers", "Legacy chunk", "h1")],
+            source_files=["pricing_and_packages.md"],
+        )
+        assert len(repo.list_kb_docs("default")) == 0
+    finally:
+        repo.close()
+
+    app_upgrade = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=upgrade_db,
+            knowledge_base_dir=str(KB_DIR),
+            async_intake_enabled=False,
+        ),
+        start_worker=False,
+    )
+    with TestClient(app_upgrade) as c_upg:
+        docs_res = c_upg.get("/knowledge-base/docs")
+        assert docs_res.status_code == 200
+        assert docs_res.json()["total"] == 3
+
 

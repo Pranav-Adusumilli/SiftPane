@@ -24,6 +24,7 @@ from app.models import (
     EventStatus,
     FeedbackExample,
     IntakeEventRequest,
+    KBDocDetail,
     KnowledgeBaseStatusResponse,
     MetricsResponse,
     NotificationStatus,
@@ -493,6 +494,38 @@ class EventRepository(ABC):
         """Return knowledge-base chunk count, source filenames, and preview chunks."""
 
     @abstractmethod
+    def is_kb_db_managed(self, workspace_id: str = "default") -> bool:
+        """Return True once workspace KB docs have been modified via DB-backed CRUD."""
+
+    @abstractmethod
+    def list_kb_docs(self, workspace_id: str = "default") -> list[KBDocDetail]:
+        """List persisted Markdown KB documents for workspace_id."""
+
+    @abstractmethod
+    def get_kb_doc(self, filename: str, workspace_id: str = "default") -> KBDocDetail | None:
+        """Return a single persisted Markdown KB document for workspace_id."""
+
+    @abstractmethod
+    def upsert_kb_doc(
+        self,
+        filename: str,
+        content: str,
+        workspace_id: str = "default",
+        updated_at: str | None = None,
+        mark_db_managed: bool = True,
+    ) -> KBDocDetail:
+        """Create or update a persisted Markdown KB document for workspace_id."""
+
+    @abstractmethod
+    def delete_kb_doc(
+        self,
+        filename: str,
+        workspace_id: str = "default",
+        mark_db_managed: bool = True,
+    ) -> bool:
+        """Delete a persisted Markdown KB document for workspace_id."""
+
+    @abstractmethod
     def close(self) -> None:
         """Close underlying database connections cleanly."""
 
@@ -545,6 +578,19 @@ class SQLiteEventRepository(EventRepository):
         # Drop legacy non-tenant KB unique index if upgrading from single-tenant DB.
         self._conn.execute("DROP INDEX IF EXISTS idx_kb_file_section_hash;")
 
+        ws_tbl = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces';"
+        ).fetchone()
+        if ws_tbl:
+            ws_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(workspaces);").fetchall()
+            }
+            if "kb_db_managed" not in ws_cols:
+                self._conn.execute(
+                    "ALTER TABLE workspaces ADD COLUMN kb_db_managed INTEGER NOT NULL DEFAULT 0;"
+                )
+
     def init_schema(self) -> None:
         now = utc_now_iso()
         with self._lock:
@@ -556,6 +602,7 @@ class SQLiteEventRepository(EventRepository):
                         name TEXT NOT NULL,
                         api_key_hash TEXT NOT NULL,
                         encrypted_llm_config TEXT,
+                        kb_db_managed INTEGER NOT NULL DEFAULT 0,
                         created_at TEXT NOT NULL
                     );
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_api_key_hash
@@ -665,6 +712,16 @@ class SQLiteEventRepository(EventRepository):
                     CREATE INDEX IF NOT EXISTS idx_kb_ws_source ON kb_chunks(workspace_id, source_file);
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_ws_file_section_hash
                         ON kb_chunks(workspace_id, source_file, section_title, content_hash);
+
+                    CREATE TABLE IF NOT EXISTS kb_docs (
+                        workspace_id TEXT NOT NULL DEFAULT 'default',
+                        filename TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (workspace_id, filename)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_kb_docs_ws_file
+                        ON kb_docs(workspace_id, filename);
 
                     CREATE TABLE IF NOT EXISTS feedback_examples (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2512,6 +2569,107 @@ class SQLiteEventRepository(EventRepository):
             fts5_enabled=self.fts5_enabled,
             chunks=chunks,
         )
+
+    def is_kb_db_managed(self, workspace_id: str = "default") -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT kb_db_managed FROM workspaces WHERE workspace_id = ?",
+                (workspace_id,),
+            ).fetchone()
+        return bool(row["kb_db_managed"]) if row else False
+
+    def list_kb_docs(self, workspace_id: str = "default") -> list[KBDocDetail]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT filename, content, updated_at
+                FROM kb_docs
+                WHERE workspace_id = ?
+                ORDER BY LOWER(filename) ASC
+                """,
+                (workspace_id,),
+            ).fetchall()
+        return [
+            KBDocDetail(
+                filename=str(r["filename"]),
+                content=str(r["content"]),
+                size_bytes=len(str(r["content"]).encode("utf-8")),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_kb_doc(self, filename: str, workspace_id: str = "default") -> KBDocDetail | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT filename, content, updated_at
+                FROM kb_docs
+                WHERE workspace_id = ? AND filename = ?
+                """,
+                (workspace_id, filename),
+            ).fetchone()
+        if row is None:
+            return None
+        content = str(row["content"])
+        return KBDocDetail(
+            filename=str(row["filename"]),
+            content=content,
+            size_bytes=len(content.encode("utf-8")),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def upsert_kb_doc(
+        self,
+        filename: str,
+        content: str,
+        workspace_id: str = "default",
+        updated_at: str | None = None,
+        mark_db_managed: bool = True,
+    ) -> KBDocDetail:
+        ts = updated_at or utc_now_iso()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO kb_docs (workspace_id, filename, content, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(workspace_id, filename) DO UPDATE SET
+                        content = excluded.content,
+                        updated_at = excluded.updated_at
+                    """,
+                    (workspace_id, filename, content, ts),
+                )
+                if mark_db_managed:
+                    self._conn.execute(
+                        "UPDATE workspaces SET kb_db_managed = 1 WHERE workspace_id = ?",
+                        (workspace_id,),
+                    )
+        return KBDocDetail(
+            filename=filename,
+            content=content,
+            size_bytes=len(content.encode("utf-8")),
+            updated_at=ts,
+        )
+
+    def delete_kb_doc(
+        self,
+        filename: str,
+        workspace_id: str = "default",
+        mark_db_managed: bool = True,
+    ) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM kb_docs WHERE workspace_id = ? AND filename = ?",
+                    (workspace_id, filename),
+                )
+                if mark_db_managed:
+                    self._conn.execute(
+                        "UPDATE workspaces SET kb_db_managed = 1 WHERE workspace_id = ?",
+                        (workspace_id,),
+                    )
+                return cur.rowcount > 0
 
     def close(self) -> None:
         with self._lock:

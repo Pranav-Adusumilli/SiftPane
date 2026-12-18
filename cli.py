@@ -362,7 +362,7 @@ def cmd_kb_reindex(args: argparse.Namespace) -> int:
         repo = create_repository(args.db or settings)
         try:
             kb = KnowledgeBaseIndex(kb_dir=settings.knowledge_base_dir, repo=repo)
-            data = kb.reindex().model_dump()
+            data = kb.reindex(sync_from_disk=True).model_dump()
         finally:
             repo.close()
 

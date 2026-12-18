@@ -32,6 +32,7 @@ from app.models import (
     EventStatus,
     FeedbackExample,
     IntakeEventRequest,
+    KBDocDetail,
     KnowledgeBaseStatusResponse,
     MetricsResponse,
     NotificationStatus,
@@ -237,6 +238,16 @@ class PostgresEventRepository(EventRepository):
         CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_ws_file_section_hash
             ON kb_chunks(workspace_id, source_file, section_title, content_hash);
         CREATE INDEX IF NOT EXISTS idx_kb_chunks_tsv ON kb_chunks USING GIN (search_vector);
+
+        CREATE TABLE IF NOT EXISTS kb_docs (
+            workspace_id TEXT NOT NULL DEFAULT 'default',
+            filename TEXT NOT NULL,
+            content TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, filename)
+        );
+        CREATE INDEX IF NOT EXISTS idx_kb_docs_ws_file ON kb_docs(workspace_id, filename);
+        ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS kb_db_managed BOOLEAN NOT NULL DEFAULT FALSE;
 
         CREATE TABLE IF NOT EXISTS feedback_examples (
             id BIGSERIAL PRIMARY KEY,
@@ -1988,6 +1999,116 @@ class PostgresEventRepository(EventRepository):
             fts5_enabled=True,
             chunks=chunks,
         )
+
+    def is_kb_db_managed(self, workspace_id: str = "default") -> bool:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT kb_db_managed FROM workspaces WHERE workspace_id = %s",
+                    (workspace_id,),
+                )
+                row = cur.fetchone()
+        return bool(row["kb_db_managed"]) if row else False
+
+    def list_kb_docs(self, workspace_id: str = "default") -> list[KBDocDetail]:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT filename, content, updated_at
+                    FROM kb_docs
+                    WHERE workspace_id = %s
+                    ORDER BY lower(filename) ASC
+                    """,
+                    (workspace_id,),
+                )
+                rows = cur.fetchall()
+        return [
+            KBDocDetail(
+                filename=str(r["filename"]),
+                content=str(r["content"]),
+                size_bytes=len(str(r["content"]).encode("utf-8")),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_kb_doc(self, filename: str, workspace_id: str = "default") -> KBDocDetail | None:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT filename, content, updated_at
+                    FROM kb_docs
+                    WHERE workspace_id = %s AND filename = %s
+                    """,
+                    (workspace_id, filename),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+        content = str(row["content"])
+        return KBDocDetail(
+            filename=str(row["filename"]),
+            content=content,
+            size_bytes=len(content.encode("utf-8")),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def upsert_kb_doc(
+        self,
+        filename: str,
+        content: str,
+        workspace_id: str = "default",
+        updated_at: str | None = None,
+        mark_db_managed: bool = True,
+    ) -> KBDocDetail:
+        ts = updated_at or utc_now_iso()
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO kb_docs (workspace_id, filename, content, updated_at)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (workspace_id, filename) DO UPDATE SET
+                        content = EXCLUDED.content,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    (workspace_id, filename, content, ts),
+                )
+                if mark_db_managed:
+                    cur.execute(
+                        "UPDATE workspaces SET kb_db_managed = TRUE WHERE workspace_id = %s",
+                        (workspace_id,),
+                    )
+            conn.commit()
+        return KBDocDetail(
+            filename=filename,
+            content=content,
+            size_bytes=len(content.encode("utf-8")),
+            updated_at=ts,
+        )
+
+    def delete_kb_doc(
+        self,
+        filename: str,
+        workspace_id: str = "default",
+        mark_db_managed: bool = True,
+    ) -> bool:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM kb_docs WHERE workspace_id = %s AND filename = %s",
+                    (workspace_id, filename),
+                )
+                deleted = cur.rowcount > 0
+                if mark_db_managed:
+                    cur.execute(
+                        "UPDATE workspaces SET kb_db_managed = TRUE WHERE workspace_id = %s",
+                        (workspace_id,),
+                    )
+            conn.commit()
+        return deleted
 
     def close(self) -> None:
         self._pool.close()
