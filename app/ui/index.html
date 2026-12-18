@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SiftPane — Intelligent Inquiry Triage</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="shell" id="appShell">
+    <!-- Left Sidebar (240px) -->
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="brand-header">
+        <svg class="brand-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="6" fill="#2563EB" />
+          <path d="M7.5 9h9M9 12.5h6M10.5 16h3" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" />
+        </svg>
+        <span class="brand-name">SiftPane</span>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-btn active" data-view="inbox">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+            <span>Inbox</span>
+          </span>
+          <span class="nav-badge" id="navInboxCount">0</span>
+        </button>
+
+        <button type="button" class="nav-btn" data-view="all">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            <span>All Events</span>
+          </span>
+          <span class="nav-badge" id="navAllCount">0</span>
+        </button>
+
+        <button type="button" class="nav-btn" data-view="dlq">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>Dead-Letter Queue</span>
+          </span>
+          <span class="nav-badge" id="navDlqCount">0</span>
+        </button>
+
+        <button type="button" class="nav-btn" data-view="kb">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            <span>Knowledge Base</span>
+          </span>
+          <span class="nav-badge" id="navKbCount">0</span>
+        </button>
+
+        <button type="button" class="nav-btn" data-view="widget">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>Widget &amp; Connectors</span>
+          </span>
+        </button>
+
+        <button type="button" class="nav-btn" data-view="analytics">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+            <span>Analytics &amp; Evals</span>
+          </span>
+        </button>
+
+        <button type="button" class="nav-btn" data-view="settings">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Settings</span>
+          </span>
+        </button>
+      </nav>
+
+      <div class="sidebar-cta-wrap">
+        <button type="button" class="btn-cta sync-gmail-btn" id="syncGmailBtn" data-action="syncGmailInbox">
+          <span class="nav-btn-left">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+            <span>Sync Gmail</span>
+          </span>
+          <kbd>Shift+S</kbd>
+        </button>
+
+        <div class="theme-segment" role="group" aria-label="Theme Switcher">
+          <button type="button" class="theme-seg-btn active" id="themeLightBtn">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/></svg>
+            <span>Light</span>
+          </button>
+          <button type="button" class="theme-seg-btn" id="themeDarkBtn">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+            <span>Dark</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button type="button" class="conn-card" id="connStatusCard" title="Open Model &amp; BYOK Settings">
+          <span class="conn-info">
+            <span class="conn-top">
+              <span class="dot dot-gray" id="sseDot"></span>
+              <span id="sseStatusText">Connecting</span>
+            </span>
+            <span class="conn-model" id="sidebarActiveModel">loading...</span>
+          </span>
+          <svg class="icon" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-column">
+      <!-- Top Header Bar (56px) -->
+      <header class="topbar">
+        <div class="global-search">
+          <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="searchInput" type="search" placeholder="Search messages, senders, or content..." />
+          <span class="global-search-hints"><kbd class="shortcut-search-kbd">Ctrl+K</kbd><kbd>/</kbd></span>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" id="refreshAllBtn" title="Refresh inbox">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="shortcutsOpenBtn" title="Keyboard shortcuts">
+            <kbd>?</kbd>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Root -->
+      <main class="workspace-root">
+        <!-- View 1: Inbox & All Events -->
+        <section class="inbox-view" id="viewInbox">
+          <div class="filter-bar">
+            <div class="filter-pills" id="statusPillBar">
+              <button type="button" class="filter-pill active" data-status="needs_approval">Needs Approval <span class="pill-count" id="pillNeedsApproval">0</span></button>
+              <button type="button" class="filter-pill" data-status="queued">Queued <span class="pill-count" id="pillQueued">0</span></button>
+              <button type="button" class="filter-pill" data-status="approved">Approved <span class="pill-count" id="pillApproved">0</span></button>
+              <button type="button" class="filter-pill" data-status="processed">Spam <span class="pill-count" id="pillSpam">0</span></button>
+              <button type="button" class="filter-pill" data-status="failed">Failed <span class="pill-count" id="pillFailed">0</span></button>
+              <button type="button" class="filter-pill" data-status="">All <span class="pill-count" id="pillAll">0</span></button>
+            </div>
+
+            <div class="intent-filter-wrap">
+              <label for="intentFilter">Intent:</label>
+              <select id="intentFilter">
+                <option value="">All Intents</option>
+                <option value="client_project">Sales Lead</option>
+                <option value="support_bug">Bug Report</option>
+                <option value="partnership">Partnership</option>
+                <option value="other">Support / General</option>
+                <option value="spam">Spam</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="inbox-split">
+            <!-- Left Message List (360px) -->
+            <div class="message-list-pane" id="messageListPane" role="listbox" aria-label="Messages"></div>
+
+            <!-- Right Detail Pane -->
+            <div class="detail-pane" id="detailPane">
+              <div class="empty-state" id="detailEmptyState">
+                <div class="empty-icon-box">
+                  <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                </div>
+                <h3>Select a message to triage</h3>
+                <p>Navigate with <kbd>J</kbd> / <kbd>K</kbd>, edit reply with <kbd>E</kbd>, or send a test inquiry to populate your inbox.</p>
+                <button type="button" class="btn-cta" id="detailSendTestBtn">Send Test Inquiry</button>
+                <span hidden>Action Executions</span>
+              </div>
+              <div class="detail-container" id="detailContainer" hidden></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 2: Dead-Letter Queue -->
+        <section class="page-scroll" id="viewDlq" hidden>
+          <div class="page-wrap">
+            <div class="page-head">
+              <div>
+                <h1>Dead-Letter Queue</h1>
+                <p>Events that exhausted retry attempts or encountered non-retryable payload errors.</p>
+              </div>
+              <button type="button" class="btn-cta" id="dlqRequeueAllBtn">Requeue All DLQ</button>
+            </div>
+
+            <div class="card">
+              <table class="dlq-table">
+                <thead>
+                  <tr>
+                    <th>Sender</th>
+                    <th>Subject / Source</th>
+                    <th>Failure Reason</th>
+                    <th>Retries</th>
+                    <th>Updated</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="dlqTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 3: Knowledge Base -->
+        <section class="page-scroll" id="viewKb" hidden>
+          <div class="page-wrap">
+            <div class="page-head">
+              <div>
+                <h1>Knowledge Base</h1>
+                <p>Edit Markdown documents in <code>knowledge_base/</code>. Saving automatically triggers SQLite FTS5 reindexing.</p>
+              </div>
+              <div class="composer-actions">
+                <span class="badge badge-neutral tabular" id="kbChunksBadge">0 chunks</span>
+                <button type="button" id="kbNewDocBtn">+ New Doc</button>
+              </div>
+            </div>
+
+            <div class="kb-split">
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title">Files</h2>
+                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);" id="kbFileCount">0</span>
+                </div>
+                <div class="card-body">
+                  <div class="kb-list" id="kbFileList"></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title mono" id="kbActiveFilename">Select a file</h2>
+                  <div class="composer-actions">
+                    <button type="button" class="btn-outline-danger btn-sm" id="kbDeleteBtn" disabled>Delete</button>
+                    <button type="button" class="btn-cta btn-sm" id="kbSaveBtn" disabled>Save &amp; Reindex</button>
+                  </div>
+                </div>
+                <div class="card-body">
+                  <textarea class="kb-editor" id="kbEditorTextarea" placeholder="Select or create a Markdown document..."></textarea>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 4: Widget & Connectors -->
+        <section class="page-scroll" id="viewWidget" hidden>
+          <div class="page-wrap">
+            <div class="page-head">
+              <div>
+                <h1>Widget &amp; Connectors</h1>
+                <p>Embed the Shadow DOM contact widget on any site, inspect live connector status, or simulate webhooks.</p>
+              </div>
+              <button type="button" id="widgetCopyBtn">Copy Embed Snippet</button>
+            </div>
+
+            <div class="grid-2">
+              <div>
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Embed Contact Widget</h2>
+                    <span class="badge badge-neutral">1-Line Drop-In</span>
+                  </div>
+                  <div class="card-body">
+                    <div class="code-block" id="widgetEmbedCode">&lt;script src="http://127.0.0.1:8000/widget.js" data-endpoint="http://127.0.0.1:8000/webhooks/intake"&gt;&lt;/script&gt;</div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Inbound &amp; Outbound Connectors</h2>
+                  </div>
+                  <div class="card-body">
+                    <div class="connector-row">
+                      <div>
+                        <strong>Gmail IMAP</strong>
+                        <div style="font-size:11.5px;color:var(--ink-secondary);">Read-only SSL inbox polling</div>
+                      </div>
+                      <span class="connector-status"><span class="dot dot-gray" id="connDotGmail"></span><span id="connTextGmail">Unconfigured</span></span>
+                    </div>
+                    <div class="connector-row">
+                      <div>
+                        <strong>GitHub Issues</strong>
+                        <div style="font-size:11.5px;color:var(--ink-secondary);">HMAC webhooks &amp; P0 escalation</div>
+                      </div>
+                      <span class="connector-status"><span class="dot dot-gray" id="connDotGithub"></span><span id="connTextGithub">Dry Run</span></span>
+                    </div>
+                    <div class="connector-row">
+                      <div>
+                        <strong>Outbound Email (Resend / SMTP)</strong>
+                        <div style="font-size:11.5px;color:var(--ink-secondary);">Approval-gated customer replies</div>
+                      </div>
+                      <span class="connector-status"><span class="dot dot-gray" id="connDotEmail"></span><span id="connTextEmail">Dry Run</span></span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Webhook Simulator</h2>
+                    <button type="button" class="btn-sm" id="duplicateLastBtn" disabled>Re-send Last</button>
+                  </div>
+                  <div class="card-body">
+                    <div class="filter-pills" style="margin-bottom:12px;">
+                      <button type="button" class="filter-pill" data-preset="project">Sales Lead</button>
+                      <button type="button" class="filter-pill" data-preset="bug">Urgent Bug</button>
+                      <button type="button" class="filter-pill" data-preset="partnership">Partnership</button>
+                      <button type="button" class="filter-pill" data-preset="spam">Spam</button>
+                      <button type="button" class="filter-pill" data-preset="github">GitHub Issue</button>
+                      <button type="button" class="filter-pill" data-preset="email">Inbound Email</button>
+                    </div>
+                    <form id="simForm">
+                      <div class="grid-2" style="gap:10px;">
+                        <div class="field">
+                          <label for="fEndpoint">Endpoint</label>
+                          <select id="fEndpoint">
+                            <option value="/webhooks/intake">/webhooks/intake</option>
+                            <option value="/webhooks/github">/webhooks/github</option>
+                            <option value="/webhooks/email">/webhooks/email</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label for="fSenderEmail">Sender Email</label>
+                          <input id="fSenderEmail" placeholder="maya@veridianlabs.ai" />
+                        </div>
+                        <div class="field">
+                          <label for="fSenderName">Sender Name</label>
+                          <input id="fSenderName" placeholder="Maya Lin" />
+                        </div>
+                        <div class="field">
+                          <label for="fExternalId">External ID</label>
+                          <input id="fExternalId" placeholder="lead_1001" />
+                        </div>
+                      </div>
+                      <div class="field" style="margin-top:10px;">
+                        <label for="fSubject">Subject</label>
+                        <input id="fSubject" placeholder="FastAPI Onboarding MVP" />
+                      </div>
+                      <div class="field" style="margin-top:10px;">
+                        <label for="fBody">Message Body</label>
+                        <textarea id="fBody" rows="3" required></textarea>
+                      </div>
+                      <input type="hidden" id="fSource" value="website_form" />
+                      <div style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                        <div style="display:flex;gap:12px;font-size:12px;">
+                          <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="fSyncMode" /> <span class="mono">sync=true</span></label>
+                          <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="fForceReprocess" /> <span class="mono">force_reprocess=true</span></label>
+                        </div>
+                        <button type="submit" class="btn-cta" id="simSubmitBtn">Send Webhook Event</button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title">Live Preview</h2>
+                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);">/widget/demo</span>
+                </div>
+                <div class="card-body">
+                  <iframe class="widget-preview-frame" src="/widget/demo" title="SiftPane Widget Preview"></iframe>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 5: Analytics & Evals -->
+        <section class="page-scroll" id="viewAnalytics" hidden>
+          <div class="page-wrap">
+            <div class="page-head">
+              <div>
+                <h1>Analytics &amp; Evals</h1>
+                <p>Live pipeline throughput, approval rates, latency, USD telemetry, and golden dataset evaluation.</p>
+              </div>
+              <div class="composer-actions">
+                <button type="button" id="analyticsRetryFailedBtn">Retry Failed</button>
+                <button type="button" class="btn-cta" id="analyticsRunEvalBtn">Run Eval Benchmark</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid" id="analyticsKpiGrid"></div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title">Volume by Intent</h2>
+                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);">Live SQLite</span>
+                </div>
+                <div class="card-body">
+                  <div class="chart-wrap" id="intentSvgChart"></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2 class="card-title">Pipeline Status Distribution</h2>
+                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);">Real-time</span>
+                </div>
+                <div class="card-body">
+                  <div class="chart-wrap" id="statusSvgChart"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View 6: Settings (BYOK) -->
+        <section class="page-scroll" id="viewSettings" hidden>
+          <div class="page-wrap" style="max-width:720px;">
+            <div class="page-head">
+              <div>
+                <h1>Settings (BYOK)</h1>
+                <p>Configure your LLM provider and API key at runtime. Stored keys remain masked and are never echoed back.</p>
+              </div>
+              <span class="badge badge-neutral mono" id="settingsMaskBadge">Not configured</span>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Runtime LLM Configuration</h2>
+                <span class="mono" style="font-size:11.5px;color:var(--ink-secondary);" id="settingsActiveProvider">deterministic_fallback</span>
+              </div>
+              <div class="card-body">
+                <form id="settingsForm">
+                  <div class="grid-2" style="gap:12px;">
+                    <div class="field">
+                      <label for="sProvider">Provider</label>
+                      <select id="sProvider">
+                        <option value="fallback">fallback (Deterministic Rule-Based)</option>
+                        <option value="openai_compatible">openai_compatible (OpenAI / Ollama / Groq)</option>
+                        <option value="anthropic">anthropic (Claude)</option>
+                        <option value="gemini">gemini (Google Gemini)</option>
+                        <option value="auto">auto</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="sModel">Model</label>
+                      <input id="sModel" placeholder="gpt-4o-mini or qwen3:4b" />
+                    </div>
+                    <div class="field">
+                      <label for="sBaseUrl">Base URL</label>
+                      <input id="sBaseUrl" placeholder="http://localhost:11434/v1" />
+                    </div>
+                    <div class="field">
+                      <label for="sTimeout">Timeout (seconds)</label>
+                      <input id="sTimeout" type="number" min="1" max="300" step="1" value="20" />
+                    </div>
+                  </div>
+
+                  <div class="field" style="margin-top:12px;">
+                    <label for="sApiKey">API Key (leave blank to preserve stored key)</label>
+                    <div class="input-with-btn">
+                      <input id="sApiKey" type="password" autocomplete="off" placeholder="Paste API key..." />
+                      <button type="button" id="toggleKeyVisBtn">Show</button>
+                    </div>
+                  </div>
+
+                  <div class="field" style="margin-top:12px;">
+                    <label for="sReasoningEffort">Reasoning Effort (Optional)</label>
+                    <select id="sReasoningEffort">
+                      <option value="">Default (auto)</option>
+                      <option value="none">none (recommended for local qwen3)</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                    </select>
+                  </div>
+
+                  <div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;">
+                      <input type="checkbox" id="sClearKey" />
+                      <span>Clear stored API key</span>
+                    </label>
+                    <div class="composer-actions">
+                      <button type="button" id="testConnectionBtn">Test Connection</button>
+                      <button type="submit" class="btn-cta" id="saveSettingsBtn">Save Settings</button>
+                    </div>
+                  </div>
+                </form>
+
+                <div class="alert-banner" id="settingsTestBanner" hidden style="margin-top:14px;margin-bottom:0;"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Reject Modal -->
+  <div class="modal-backdrop" id="rejectModal" hidden>
+    <div class="modal-card" role="dialog" aria-label="Reject Inquiry">
+      <div class="modal-head">
+        <h3>Reject Inquiry</h3>
+        <button type="button" class="btn-sm" id="rejectCancelBtn">Esc</button>
+      </div>
+      <form class="modal-body" id="rejectForm">
+        <div class="field">
+          <label for="rejectReasonInput">Rejection Reason (saved as negative feedback example)</label>
+          <input id="rejectReasonInput" placeholder="Out of scope / invalid budget / duplicate..." required />
+        </div>
+        <div class="composer-actions" style="justify-content:flex-end;">
+          <button type="button" id="rejectCancelBtn2">Cancel</button>
+          <button type="submit" class="btn-outline-danger">Confirm Reject</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New KB Doc Modal -->
+  <div class="modal-backdrop" id="kbNewModal" hidden>
+    <div class="modal-card" role="dialog" aria-label="New KB Document">
+      <div class="modal-head">
+        <h3>New Knowledge Base Document</h3>
+        <button type="button" class="btn-sm" id="kbNewCancelBtn">Esc</button>
+      </div>
+      <form class="modal-body" id="kbNewForm">
+        <div class="field">
+          <label for="kbNewFilename">Filename (e.g. enterprise_faq.md)</label>
+          <input id="kbNewFilename" placeholder="enterprise_faq.md" required />
+        </div>
+        <div class="field">
+          <label for="kbNewContent">Markdown Content</label>
+          <textarea id="kbNewContent" rows="5" required># Policy Overview
+
+Add pricing, SLA, or onboarding guidelines here.</textarea>
+        </div>
+        <div class="composer-actions" style="justify-content:flex-end;">
+          <button type="button" id="kbNewCancelBtn2">Cancel</button>
+          <button type="submit" class="btn-cta">Create &amp; Reindex</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div class="modal-backdrop" id="shortcutsModal" hidden>
+    <div class="modal-card" role="dialog" aria-label="Keyboard Shortcuts">
+      <div class="modal-head">
+        <h3>Keyboard Shortcuts</h3>
+        <button type="button" class="btn-sm" id="shortcutsCloseBtn">Esc</button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcut-row"><span>Focus global search</span><span><kbd class="shortcut-search-kbd">Ctrl+K</kbd> or <kbd>/</kbd></span></div>
+        <div class="shortcut-row"><span>Next / previous message</span><span><kbd>J</kbd> / <kbd>K</kbd></span></div>
+        <div class="shortcut-row"><span>Focus reply composer</span><kbd>E</kbd></div>
+        <div class="shortcut-row"><span>Approve &amp; dispatch</span><kbd class="shortcut-approve-kbd">Ctrl+Enter</kbd></div>
+        <div class="shortcut-row"><span>Reject inquiry</span><kbd>R</kbd></div>
+        <div class="shortcut-row"><span>Sync Gmail inbox</span><kbd>Shift+S</kbd></div>
+        <div class="shortcut-row"><span>Close / clear focus</span><kbd>Esc</kbd></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

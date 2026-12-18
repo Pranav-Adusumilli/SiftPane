@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+output.txt
+.venv/
+venv/
+.neon
+node_modules/
+knowledge_base/_workspaces/
