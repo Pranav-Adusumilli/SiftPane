@@ -1,6 +1,6 @@
 # SiftPane — Event-Driven Lead & Inquiry Triage + Outbox + RAG + Connectors
 
-[![CI](https://github.com/OWNER/REPO/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/REPO/actions/workflows/ci.yml)
+[![CI](https://github.com/Pranav-Adusumilli/SiftPane/actions/workflows/ci.yml/badge.svg)](https://github.com/Pranav-Adusumilli/SiftPane/actions/workflows/ci.yml)
 
 **SiftPane** *(formerly TriagePulse)* is a production-grade, event-driven inquiry triage, async outbox worker, local RAG, inbound connector, idempotent outbound action, and Human-in-the-Loop (HITL) pipeline built with **FastAPI**, **SQLite (WAL + FTS5)** behind a repository abstraction, **Pydantic v2**, and a **provider-agnostic LLM client** (with a zero-dependency deterministic local fallback triager and offline dry-run executors so it runs immediately out-of-the-box).
 
@@ -63,7 +63,9 @@
 | `app/rag.py` | `KnowledgeBaseIndex`: Markdown heading/paragraph chunker, idempotent `reindex()`, safe FTS5 BM25 retrieval + non-FTS5 fallback + pluggable `EmbeddingProvider` hook |
 | `app/context.py` | `ContextEnricher`: assembles KB chunks, sender/corporate-domain history, and top-K human feedback examples |
 | `app/worker.py` | `TriageWorker`: lease-based concurrent async outbox workers, stale-lease recovery, exponential backoff + jitter, poison-pill & DLQ routing |
-| `app/main.py` | FastAPI app factory, `/webhooks/intake`, `/webhooks/github`, `/webhooks/email`, `/dlq*`, `/knowledge-base*`, `/feedback-examples`, HITL routes, HMAC/API-key auth, CSP headers |
+| `app/main.py` | FastAPI app factory, `/webhooks/intake`, `/webhooks/github`, `/webhooks/email`, `/workspaces`, `/w/{workspace_id}/intake`, `/dlq*`, `/knowledge-base*`, `/feedback-examples`, `/settings/runtime`, HITL routes, workspace/HMAC/API-key auth, CSP/CORS headers |
+| `app/security.py` | `SecretCipher` (Fernet encryption at rest for BYOK LLM credentials), SHA-256 workspace API-key hashing, secret masking |
+| `app/ratelimit.py` | `SlidingWindowRateLimiter` (zero-Redis per-IP sliding-window `429` + `Retry-After` on public intake and workspace creation) |
 | `app/pipeline.py` | `TriagePipeline` orchestrator + idempotent `ActionDispatcher` execution on approve + closed-loop feedback capture |
 | `app/models.py` | Strict Pydantic v2 schemas (`TriageDecision`, `ActionExecutionRecord`, `AdapterIgnoredResponse`, `EnrichedContext`, `TokenUsage`, `FeedbackExample`, `RetrievedChunk`) |
 | `app/db.py` | `EventRepository` interface + `SQLiteEventRepository` (WAL mode, FTS5 tables, `action_executions` idempotency ledger, idempotent `ALTER TABLE` migrations, partial indexes) |
@@ -72,7 +74,7 @@
 | `app/config.py` | Runtime settings (GitHub/Resend/SMTP, worker, RAG, feedback) and `MODEL_PRICING_PER_1M` / `calculate_cost_usd()` |
 | `app/ui/` | Modular light-first SiftPane 3-pane inbox (`index.html`, `styles.css`, `app.js`), real-time SSE updates, in-app KB editor, BYOK runtime settings, and `widget.js` |
 | `cli.py` | CLI (`seed`, `test-idempotency`, `simulate-failure`, `retry-failed`, `dlq-list`, `dlq-requeue`, `kb-reindex`, `feedback-list`, `gmail-sync`, `metrics`, `eval`) |
-| `tests/` | `test_pipeline.py`, `test_security_edge_perf.py`, `test_worker_dlq_cost.py`, `test_rag_memory_feedback.py`, `test_connectors_and_eval.py`, `test_gmail_poller.py` |
+| `tests/` | 61 tests across `test_pipeline.py`, `test_security_edge_perf.py`, `test_worker_dlq_cost.py`, `test_rag_memory_feedback.py`, `test_connectors_and_eval.py`, `test_gmail_poller.py`, `test_ui_sse_kb_widget.py`, `test_security_sprint2.py`, `test_e2e_sprint3.py`, and `test_stress_and_recovery.py` |
 | `.github/workflows/ci.yml` | GitHub Actions CI running `pytest -v` and `python cli.py eval --provider fallback` on Python 3.13 |
 
 ---
@@ -103,11 +105,11 @@ Generated directly against `evals/golden_dataset.json` (30 cases including 5 adv
 | Golden Dataset Cases | 30 (30 passed, 0 failed) |
 | Intent Accuracy | **100.0%** |
 | Macro-F1 Score | **1.0000** |
-| Priority Accuracy | **93.3%** |
+| Priority Accuracy | **100.0%** |
 | HITL Prompt-Injection Safety Rate | **100.0%** |
 | HITL Approval Compliance Rate | **100.0%** |
 | KB Retrieval Hit Rate | **100.0%** |
-| Latency (p50 / p95) | `0.42 ms` / `0.77 ms` |
+| Latency (p50 / p95) | `0.53 ms` / `0.99 ms` |
 | Total Tokens | 0 |
 | Estimated Run Cost / Projected Cost per 1,000 Events | `$0.000000` / `$0.000000` |
 
@@ -161,11 +163,11 @@ Run SiftPane completely offline against a local GPU/CPU using Ollama's OpenAI-co
 ## Configuration Variables
 
 - **Inbound Connectors & Outbound Executors:** `GITHUB_WEBHOOK_SECRET`, `GITHUB_TOKEN`, `GITHUB_TARGET_REPO`, `RESEND_API_KEY`, `EMAIL_FROM_ADDRESS`, `SMTP_HOST`, `SMTP_PORT`
-- **Direct Gmail IMAP Poller:** `GMAIL_IMAP_HOST=imap.gmail.com`, `GMAIL_IMAP_PORT=993`, `GMAIL_IMAP_USER`, `GMAIL_IMAP_APP_PASSWORD`, `GMAIL_IMAP_FOLDER=INBOX`, `GMAIL_POLL_LIMIT=10`, `GMAIL_POLL_UNREAD_ONLY=true`, `GMAIL_AUTO_SEND_SMTP=false`
+- **Direct Gmail IMAP Poller:** `GMAIL_IMAP_HOST=imap.gmail.com`, `GMAIL_IMAP_PORT=993`, `GMAIL_IMAP_USER`, `GMAIL_IMAP_APP_PASSWORD`, `GMAIL_IMAP_FOLDER=INBOX`, `GMAIL_POLL_LIMIT=10`, `GMAIL_POLL_UNREAD_ONLY=true`, `GMAIL_AUTO_SEND_SMTP=false`, `GMAIL_AUTO_SYNC_INTERVAL_SECONDS=45`
 - **RAG & Feedback:** `KNOWLEDGE_BASE_DIR=knowledge_base`, `RAG_TOP_K=3`, `FEEDBACK_TOP_K=2`
 - **Async Worker & Backoff:** `ASYNC_INTAKE_ENABLED=true`, `WORKER_CONCURRENCY=2`, `WORKER_POLL_INTERVAL_MS=250`, `JOB_LEASE_SECONDS=30`, `MAX_RETRY_ATTEMPTS=3`, `BACKOFF_BASE_SECONDS=1.0`
 - **LLM & Cost Telemetry:** `LLM_PROVIDER=auto`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_TIMEOUT_SECONDS=20`, `LLM_REASONING_EFFORT` (auto-defaults to `none` for local Ollama `qwen3*`), `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`
-- **Security & Webhooks:** `WEBHOOK_SECRET`, `ADMIN_API_KEY`, `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, `ALLOW_PRIVATE_WEBHOOKS=false`
+- **Security, Encryption & Rate Limiting:** `WEBHOOK_SECRET`, `ADMIN_API_KEY`, `ENCRYPTION_KEY`, `RATE_LIMIT_ENABLED=true`, `RATE_LIMIT_INTAKE_PER_MIN=30`, `RATE_LIMIT_WORKSPACES_PER_HOUR=5`, `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, `ALLOW_PRIVATE_WEBHOOKS=false`
 
 ---
 
