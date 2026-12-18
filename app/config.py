@@ -146,6 +146,8 @@ class Settings:
     webhook_secret: str = ""
     admin_api_key: str = ""
     encryption_key: str = ""
+    public_sandbox_readonly: bool = False
+    public_workspace_signup: bool = False
 
     # Sliding-window rate limiting (zero-Redis)
     rate_limit_enabled: bool = True
@@ -236,6 +238,8 @@ class Settings:
             webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
             admin_api_key=os.getenv("ADMIN_API_KEY", "").strip(),
             encryption_key=os.getenv("ENCRYPTION_KEY", "").strip(),
+            public_sandbox_readonly=_env_bool("PUBLIC_SANDBOX_READONLY", False),
+            public_workspace_signup=_env_bool("PUBLIC_WORKSPACE_SIGNUP", False),
             rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
             rate_limit_intake_per_min=max(1, int(os.getenv("RATE_LIMIT_INTAKE_PER_MIN", "30"))),
             rate_limit_workspaces_per_hour=max(

@@ -15,6 +15,10 @@ services:
         value: "true"
       - key: SANDBOX_AUTOSEED
         value: "true"
+      - key: PUBLIC_SANDBOX_READONLY
+        value: "true"
+      - key: PUBLIC_WORKSPACE_SIGNUP
+        value: "true"
       - key: ACTIONS_DRY_RUN
         value: "true"
       - key: LLM_PROVIDER

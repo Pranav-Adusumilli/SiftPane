@@ -261,6 +261,13 @@ def _require_admin_auth(request: Request) -> None:
     raise HTTPException(status_code=401, detail="Unauthorized: valid admin API key required")
 
 
+def _require_workspace_creation_auth(request: Request) -> None:
+    """Protect POST /workspaces behind ADMIN_API_KEY unless PUBLIC_WORKSPACE_SIGNUP=true."""
+    if request.app.state.settings.public_workspace_signup:
+        return
+    _require_admin_auth(request)
+
+
 def _resolve_workspace_auth(request: Request) -> str:
     """
     Authenticate caller and return strict workspace_id for tenant isolation.
@@ -268,8 +275,11 @@ def _resolve_workspace_auth(request: Request) -> str:
     - Matching ADMIN_API_KEY: defaults to 'default', or honors X-Workspace-Id if present.
     - Matching workspace API key: binds caller strictly to that workspace_id (403 on mismatch).
     - Invalid API key: 401 Unauthorized (even when ADMIN_API_KEY is unset).
-    - Unauthenticated caller when ADMIN_API_KEY is unset: permits 'default' workspace only;
-      requesting a non-default X-Workspace-Id without a key raises 401.
+    - Unauthenticated caller on non-default workspace: always 401 Unauthorized.
+    - Unauthenticated caller on 'default' when ADMIN_API_KEY is set:
+      - If PUBLIC_SANDBOX_READONLY=true: permits GET/HEAD/OPTIONS on 'default',
+        and rejects mutating methods with 403 inviting Private Workspace signup.
+      - Otherwise: 401 Unauthorized.
     """
     cur_settings: Settings = request.app.state.settings
     repo: EventRepository = request.app.state.repo
@@ -296,14 +306,25 @@ def _resolve_workspace_auth(request: Request) -> str:
         request.state.workspace_id = ws.workspace_id
         return ws.workspace_id
 
-    if expected_admin:
-        raise HTTPException(status_code=401, detail="Unauthorized: valid admin API key required")
-
     if requested_ws_hdr and requested_ws_hdr != "default":
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: workspace API key required for tenant workspace",
         )
+
+    if expected_admin:
+        if cur_settings.public_sandbox_readonly:
+            if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+                request.state.workspace_id = "default"
+                return "default"
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Public sandbox is read-only. Create a free Private Workspace "
+                    "to test approvals, KB edits, and BYOK."
+                ),
+            )
+        raise HTTPException(status_code=401, detail="Unauthorized: valid admin API key required")
 
     request.state.workspace_id = "default"
     return "default"
@@ -700,7 +721,7 @@ def create_app(
         "/workspaces",
         response_model=WorkspaceCreateResponse,
         status_code=status.HTTP_201_CREATED,
-        dependencies=[Depends(_rate_limit_workspaces), Depends(_require_admin_auth)],
+        dependencies=[Depends(_rate_limit_workspaces), Depends(_require_workspace_creation_auth)],
     )
     def create_workspace(
         payload: WorkspaceCreateRequest,

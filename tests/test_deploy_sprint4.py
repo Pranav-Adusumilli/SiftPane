@@ -216,6 +216,8 @@ def test_docker_and_render_blueprint_contract() -> None:
         "region: singapore",
         "healthCheckPath: /health",
         "SANDBOX_AUTOSEED",
+        "PUBLIC_SANDBOX_READONLY",
+        "PUBLIC_WORKSPACE_SIGNUP",
         "DATABASE_URL",
         "ADMIN_API_KEY",
         "ENCRYPTION_KEY",
@@ -223,3 +225,145 @@ def test_docker_and_render_blueprint_contract() -> None:
         "sync: false",
     ):
         assert expected in render_yaml
+
+
+def test_public_sandbox_readonly_and_workspace_signup_flags(tmp_path: Path) -> None:
+    admin_key = "adm_prod_secret_9876"
+
+    # 1. Default strict mode: ADMIN_API_KEY set and both public flags false -> 401 on default & /workspaces
+    app_strict = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=str(tmp_path / "strict.db"),
+            admin_api_key=admin_key,
+            sandbox_autoseed=True,
+            public_sandbox_readonly=False,
+            public_workspace_signup=False,
+        ),
+        start_worker=False,
+    )
+    with TestClient(app_strict) as client:
+        assert client.get("/events").status_code == 401
+        assert client.get("/metrics").status_code == 401
+        assert client.get("/settings/runtime").status_code == 401
+        assert client.post("/workspaces", json={"name": "Blocked Tenant"}).status_code == 401
+        assert client.get("/events", headers={"X-API-Key": admin_key}).status_code == 200
+
+    # 2. PUBLIC_SANDBOX_READONLY=true -> GETs on 'default' return 200, writes return 403 unless ADMIN_API_KEY sent
+    app_ro = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=str(tmp_path / "readonly.db"),
+            admin_api_key=admin_key,
+            sandbox_autoseed=True,
+            public_sandbox_readonly=True,
+            public_workspace_signup=False,
+        ),
+        start_worker=False,
+    )
+    with TestClient(app_ro) as client:
+        events_res = client.get("/events")
+        assert events_res.status_code == 200
+        items = events_res.json()["items"]
+        assert len(items) == 4
+        pending_id = next(it["event_id"] for it in items if it["status"] == "needs_approval")
+
+        assert client.get(f"/events/{pending_id}").status_code == 200
+        assert client.get("/metrics").status_code == 200
+        assert client.get("/knowledge-base").status_code == 200
+        assert client.get("/knowledge-base/docs").status_code == 200
+        assert client.get("/dlq").status_code == 200
+        assert client.get("/feedback-examples").status_code == 200
+        rt_res = client.get("/settings/runtime")
+        assert rt_res.status_code == 200
+        assert rt_res.json()["api_key_masked"] == ""
+
+        # Non-default workspace & wrong API key still get 401
+        assert client.get("/events", headers={"X-Workspace-Id": "ws_private_99"}).status_code == 401
+        assert client.get("/events", headers={"X-API-Key": "wrong_key"}).status_code == 401
+
+        # Unauthenticated mutations on 'default' return 403 with inviting message
+        expected_msg = (
+            "Public sandbox is read-only. Create a free Private Workspace "
+            "to test approvals, KB edits, and BYOK."
+        )
+        for bad_res in (
+            client.post(f"/events/{pending_id}/approve", json={}),
+            client.post(f"/events/{pending_id}/reject", json={"reason": "test"}),
+            client.put("/settings/runtime", json={"llm_provider": "fallback"}),
+            client.post("/knowledge-base/docs", json={"filename": "hack.md", "content": "# No"}),
+            client.post("/dlq/requeue-all"),
+        ):
+            assert bad_res.status_code == 403
+            assert bad_res.json()["detail"] == expected_msg
+
+        # Admin key still unlocks full mutations on 'default'
+        ok_approve = client.post(
+            f"/events/{pending_id}/approve",
+            headers={"X-API-Key": admin_key},
+            json={"reviewer": "admin"},
+        )
+        assert ok_approve.status_code == 200
+        assert ok_approve.json()["event"]["status"] == "approved"
+
+        ok_rt = client.put(
+            "/settings/runtime",
+            headers={"X-API-Key": admin_key},
+            json={"llm_provider": "fallback"},
+        )
+        assert ok_rt.status_code == 200
+
+        # Still blocked when PUBLIC_WORKSPACE_SIGNUP=false
+        assert client.post("/workspaces", json={"name": "Still Blocked"}).status_code == 401
+
+    # 3. PUBLIC_WORKSPACE_SIGNUP=true allows unauthenticated workspace creation even when ADMIN_API_KEY is set
+    app_signup = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=str(tmp_path / "signup.db"),
+            admin_api_key=admin_key,
+            sandbox_autoseed=True,
+            public_sandbox_readonly=True,
+            public_workspace_signup=True,
+        ),
+        start_worker=False,
+    )
+    with TestClient(app_signup) as client:
+        ws_res = client.post("/workspaces", json={"name": "Public Signup Corp"})
+        assert ws_res.status_code == 201
+        ws_data = ws_res.json()
+        assert ws_data["workspace_id"].startswith("ws_")
+        assert ws_data["api_key"].startswith("sp_live_")
+
+        ws_headers = {"X-API-Key": ws_data["api_key"], "X-Workspace-Id": ws_data["workspace_id"]}
+        intake = client.post(
+            f"/w/{ws_data['workspace_id']}/intake?sync=true",
+            json={
+                "source": "embed_widget",
+                "external_id": "self_serve_1",
+                "sender_name": "Alex",
+                "sender_email": "alex@acme.io",
+                "subject": "Enterprise Onboarding ($18k, 4 weeks)",
+                "body": "Need custom FastAPI workflow with $18,000 budget in 4 weeks.",
+            },
+        )
+        assert intake.status_code == 200
+        ev_id = intake.json()["event_id"]
+
+        ws_approve = client.post(f"/events/{ev_id}/approve", headers=ws_headers, json={"reviewer": "owner"})
+        assert ws_approve.status_code == 200
+        assert ws_approve.json()["event"]["status"] == "approved"
+
+        # Workspace key cannot touch 'default'
+        assert (
+            client.get(
+                "/events",
+                headers={"X-API-Key": ws_data["api_key"], "X-Workspace-Id": "default"},
+            ).status_code
+            == 403
+        )
+
+    # Verify UI helper handles read-only 403 message explicitly
+    app_js = (ROOT_DIR / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+    assert "Public sandbox is read-only" in app_js
+

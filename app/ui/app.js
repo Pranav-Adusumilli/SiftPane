@@ -183,12 +183,18 @@
 
   function showToast(msg, variant) {
     var el = $("toast");
+    var effectiveVariant = variant || "ok";
+    var timeoutMs = 4200;
+    if (typeof msg === "string" && msg.indexOf("Public sandbox is read-only") !== -1) {
+      effectiveVariant = "warn";
+      timeoutMs = 6500;
+    }
     el.textContent = msg;
-    el.className = "toast show " + (variant || "ok");
+    el.className = "toast show " + effectiveVariant;
     clearTimeout(el._timer);
     el._timer = setTimeout(function () {
       el.className = "toast";
-    }, 4200);
+    }, timeoutMs);
   }
 
   function workspaceAuthHeaders(baseHeaders) {
@@ -209,7 +215,10 @@
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) {
           var detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || "Request failed");
-          throw new Error(detail);
+          var err = new Error(detail);
+          err.status = res.status;
+          err.isSandboxReadOnly = res.status === 403 && detail.indexOf("Public sandbox is read-only") !== -1;
+          throw err;
         }
         return data;
       });
@@ -867,6 +876,7 @@
         return Promise.all([loadMetrics(), loadEvents()]);
       })
       .catch(function (err) {
+        if (err.isSandboxReadOnly) closeRejectModal();
         showToast(err.message, "err");
       });
   }
@@ -1073,6 +1083,7 @@
         return Promise.all([loadKbDocs(), loadMetrics()]);
       })
       .catch(function (err) {
+        if (err.isSandboxReadOnly) $("kbNewModal").hidden = true;
         showToast(err.message, "err");
       });
   }
