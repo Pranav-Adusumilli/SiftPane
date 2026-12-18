@@ -43,7 +43,6 @@ from app.db import (
     EventNotFoundError,
     EventRepository,
     InvalidStateTransitionError,
-    SQLiteEventRepository,
     create_repository,
 )
 from app.events_bus import EventBroadcaster
@@ -93,12 +92,16 @@ from app.notifier import ActionNotifier
 from app.pipeline import TriagePipeline
 from app.rag import KnowledgeBaseIndex
 from app.ratelimit import RateLimitRule, SlidingWindowRateLimiter, extract_client_ip
+from app.sandbox import seed_sandbox_if_empty
 from app.security import SecretCipher, hash_api_key, mask_secret
 from app.triage import Triager, build_llm_provider
 from app.worker import TriageWorker
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 UI_PATH = UI_DIR / "index.html"
+LANDING_PATH = UI_DIR / "landing.html"
+LANDING_JS_PATH = UI_DIR / "landing.js"
+FAVICON_PATH = UI_DIR / "favicon.svg"
 UI_CSS_PATH = UI_DIR / "styles.css"
 UI_JS_PATH = UI_DIR / "app.js"
 WIDGET_JS_PATH = UI_DIR / "widget.js"
@@ -366,7 +369,7 @@ def create_app(
     _configure_logging(resolved_settings.log_level)
 
     owns_repo = repo is None
-    resolved_repo = repo or create_repository(resolved_settings.database_path)
+    resolved_repo = repo or create_repository(resolved_settings)
     resolved_triager = triager or Triager(build_llm_provider(resolved_settings))
     resolved_notifier = notifier or ActionNotifier.from_settings(resolved_settings)
     resolved_dispatcher = action_dispatcher or ActionDispatcher.from_settings(
@@ -375,7 +378,7 @@ def create_app(
     )
 
     resolved_kb: KnowledgeBaseIndex | None = kb_index
-    if resolved_kb is None and isinstance(resolved_repo, SQLiteEventRepository):
+    if resolved_kb is None:
         resolved_kb = KnowledgeBaseIndex(
             kb_dir=resolved_settings.knowledge_base_dir,
             repo=resolved_repo,
@@ -477,11 +480,14 @@ def create_app(
     )
 
     ui_cache: dict[str, object] = {"mtime_ns": None, "html": None}
+    landing_cache: dict[str, object] = {"mtime_ns": None, "html": None}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if resolved_kb is not None:
             resolved_kb.ensure_indexed()
+        if resolved_settings.sandbox_autoseed:
+            seed_sandbox_if_empty(pipeline, resolved_repo)
         if start_worker:
             await resolved_worker.start()
         try:
@@ -540,7 +546,7 @@ def create_app(
         else:
             response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        if request.url.path == "/":
+        if request.url.path in {"/", "/app"}:
             response.headers.setdefault(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; "
@@ -559,6 +565,16 @@ def create_app(
         return request.app.state.pipeline
 
     @fastapi_app.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def serve_landing() -> HTMLResponse:
+        if not LANDING_PATH.is_file():
+            raise HTTPException(status_code=404, detail="Landing page file not found")
+        stat_mtime = LANDING_PATH.stat().st_mtime_ns
+        if landing_cache["mtime_ns"] != stat_mtime or landing_cache["html"] is None:
+            landing_cache["html"] = LANDING_PATH.read_text(encoding="utf-8")
+            landing_cache["mtime_ns"] = stat_mtime
+        return HTMLResponse(content=str(landing_cache["html"]))
+
+    @fastapi_app.get("/app", response_class=HTMLResponse, include_in_schema=False)
     def serve_dashboard() -> HTMLResponse:
         if not UI_PATH.is_file():
             raise HTTPException(status_code=404, detail="Dashboard UI file not found")
@@ -567,6 +583,26 @@ def create_app(
             ui_cache["html"] = UI_PATH.read_text(encoding="utf-8")
             ui_cache["mtime_ns"] = stat_mtime
         return HTMLResponse(content=str(ui_cache["html"]))
+
+    @fastapi_app.get("/ui/landing.js", include_in_schema=False)
+    def serve_landing_js() -> Response:
+        if not LANDING_JS_PATH.is_file():
+            raise HTTPException(status_code=404, detail="Landing script not found")
+        return Response(
+            content=LANDING_JS_PATH.read_text(encoding="utf-8"),
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @fastapi_app.get("/ui/favicon.svg", include_in_schema=False)
+    def serve_favicon() -> Response:
+        if not FAVICON_PATH.is_file():
+            raise HTTPException(status_code=404, detail="Favicon not found")
+        return Response(
+            content=FAVICON_PATH.read_text(encoding="utf-8"),
+            media_type="image/svg+xml; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @fastapi_app.get("/ui/styles.css", include_in_schema=False)
     def serve_styles() -> Response:
@@ -602,8 +638,20 @@ def create_app(
         )
 
     @fastapi_app.get("/widget/demo", response_class=HTMLResponse, include_in_schema=False)
-    def serve_widget_demo() -> HTMLResponse:
-        demo_html = """<!DOCTYPE html>
+    def serve_widget_demo(
+        workspace_id: str | None = Query(
+            default=None,
+            min_length=3,
+            max_length=64,
+            pattern=r"^[A-Za-z0-9_-]+$",
+        ),
+    ) -> HTMLResponse:
+        endpoint = (
+            f"/w/{workspace_id}/intake"
+            if workspace_id and workspace_id != "default"
+            else "/webhooks/intake"
+        )
+        demo_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -614,9 +662,9 @@ def create_app(
 <body class="widget-demo-body">
   <div class="widget-demo-card">
     <h2>Live Embedded Widget Preview</h2>
-    <p>This sandbox page embeds <code>&lt;script src="/widget.js" data-endpoint="/webhooks/intake"&gt;&lt;/script&gt;</code> inside an isolated Shadow DOM container. Click the Contact button in the bottom-right corner to submit a test inquiry.</p>
+    <p>This sandbox page embeds <code>&lt;script src="/widget.js" data-endpoint="{endpoint}"&gt;&lt;/script&gt;</code> inside an isolated Shadow DOM container. Click the Contact button in the bottom-right corner to submit a test inquiry.</p>
   </div>
-  <script src="/widget.js" data-endpoint="/webhooks/intake"></script>
+  <script src="/widget.js" data-endpoint="{endpoint}"></script>
 </body>
 </html>"""
         return HTMLResponse(content=demo_html)

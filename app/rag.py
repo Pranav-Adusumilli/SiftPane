@@ -9,11 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
-from app.db import (
-    SQLiteEventRepository,
-    build_safe_fts5_match_expr,
-    sanitize_fts5_tokens,
-)
+from app.db import EventRepository, create_repository
 from app.models import (
     KBDocDeleteResponse,
     KBDocDetail,
@@ -123,18 +119,18 @@ class KnowledgeBaseIndex:
     def __init__(
         self,
         kb_dir: str | Path = "knowledge_base",
-        repo: SQLiteEventRepository | None = None,
+        repo: EventRepository | None = None,
         db_path: str = "data/triagepulse.db",
         embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
         self.kb_dir = Path(kb_dir)
         self._owns_repo = repo is None
-        self._repo = repo or SQLiteEventRepository(db_path)
+        self._repo = repo or create_repository(db_path)
         self.embedding_provider = embedding_provider
 
     @property
     def fts5_enabled(self) -> bool:
-        return self._repo.fts5_enabled
+        return self._repo.fts_enabled
 
     def close(self) -> None:
         if self._owns_repo:
@@ -155,12 +151,7 @@ class KnowledgeBaseIndex:
     def ensure_indexed(self, workspace_id: str = "default") -> ReindexResponse | None:
         """Automatically index workspace KB directory on startup if kb_chunks is empty."""
         target_dir = self._kb_dir_for_workspace(workspace_id)
-        with self._repo._lock:
-            row = self._repo._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE workspace_id = ?",
-                (workspace_id,),
-            ).fetchone()
-            count = int(row["cnt"]) if row else 0
+        count = self._repo.count_kb_chunks(workspace_id=workspace_id)
         if count == 0 and target_dir.is_dir():
             return self.reindex(workspace_id=workspace_id)
         return None
@@ -266,7 +257,6 @@ class KnowledgeBaseIndex:
         Idempotently scan Markdown files in workspace KB dir and sync changed/added/deleted chunks.
         """
         target_dir = self._kb_dir_for_workspace(workspace_id)
-        now = utc_now_iso()
         desired_rows: list[tuple[str, str, str, str]] = []
         source_files: list[str] = []
 
@@ -281,112 +271,11 @@ class KnowledgeBaseIndex:
                 for section_title, content, content_hash in chunk_markdown_document(rel_path, raw):
                     desired_rows.append((rel_path, section_title, content, content_hash))
 
-        added = 0
-        updated = 0
-        removed = 0
-        unchanged = 0
-
-        with self._repo._lock:
-            with self._repo._conn:
-                existing = self._repo._conn.execute(
-                    """
-                    SELECT id, source_file, section_title, content_hash
-                    FROM kb_chunks
-                    WHERE workspace_id = ?
-                    """,
-                    (workspace_id,),
-                ).fetchall()
-                existing_by_key: dict[tuple[str, str], tuple[int, str]] = {}
-                duplicates_to_delete: list[int] = []
-
-                for r in existing:
-                    key = (str(r["source_file"]), str(r["section_title"]))
-                    row_id = int(r["id"])
-                    if key in existing_by_key:
-                        duplicates_to_delete.append(row_id)
-                    else:
-                        existing_by_key[key] = (row_id, str(r["content_hash"]))
-
-                for dup_id in duplicates_to_delete:
-                    self._delete_chunk_locked(dup_id)
-                    removed += 1
-
-                desired_keys: set[tuple[str, str]] = set()
-                for src, sec, content, content_hash in desired_rows:
-                    key = (src, sec)
-                    desired_keys.add(key)
-                    if key in existing_by_key:
-                        row_id, old_hash = existing_by_key[key]
-                        if old_hash == content_hash:
-                            unchanged += 1
-                            continue
-                        self._repo._conn.execute(
-                            """
-                            UPDATE kb_chunks
-                            SET content = ?, content_hash = ?, updated_at = ?
-                            WHERE id = ? AND workspace_id = ?
-                            """,
-                            (content, content_hash, now, row_id, workspace_id),
-                        )
-                        if self._repo.fts5_enabled:
-                            self._repo._conn.execute(
-                                "DELETE FROM kb_chunks_fts WHERE rowid = ?",
-                                (row_id,),
-                            )
-                            self._repo._conn.execute(
-                                """
-                                INSERT INTO kb_chunks_fts (rowid, source_file, section_title, content)
-                                VALUES (?, ?, ?, ?)
-                                """,
-                                (row_id, src, sec, content),
-                            )
-                        updated += 1
-                    else:
-                        cursor = self._repo._conn.execute(
-                            """
-                            INSERT INTO kb_chunks (
-                                workspace_id, source_file, section_title, content,
-                                content_hash, created_at, updated_at
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (workspace_id, src, sec, content, content_hash, now, now),
-                        )
-                        new_id = int(cursor.lastrowid)
-                        if self._repo.fts5_enabled:
-                            self._repo._conn.execute(
-                                """
-                                INSERT INTO kb_chunks_fts (rowid, source_file, section_title, content)
-                                VALUES (?, ?, ?, ?)
-                                """,
-                                (new_id, src, sec, content),
-                            )
-                        added += 1
-
-                for key, (row_id, _) in existing_by_key.items():
-                    if key not in desired_keys:
-                        self._delete_chunk_locked(row_id)
-                        removed += 1
-
-                total_row = self._repo._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE workspace_id = ?",
-                    (workspace_id,),
-                ).fetchone()
-                total_chunks = int(total_row["cnt"]) if total_row else 0
-
-        return ReindexResponse(
-            added=added,
-            updated=updated,
-            removed=removed,
-            unchanged=unchanged,
-            total_chunks=total_chunks,
+        return self._repo.sync_kb_chunks(
+            workspace_id=workspace_id,
+            desired_rows=desired_rows,
             source_files=source_files,
         )
-
-    def _delete_chunk_locked(self, row_id: int) -> None:
-        self._repo._conn.execute("DELETE FROM kb_chunks WHERE id = ?", (row_id,))
-        if self._repo.fts5_enabled:
-            self._repo._conn.execute("DELETE FROM kb_chunks_fts WHERE rowid = ?", (row_id,))
 
     def retrieve(
         self,
@@ -395,83 +284,16 @@ class KnowledgeBaseIndex:
         workspace_id: str = "default",
     ) -> list[RetrievedChunk]:
         """
-        Retrieve top-K relevant chunks scoped to workspace_id safely using FTS5 BM25.
+        Retrieve top-K relevant chunks scoped to workspace_id safely via repository full-text search.
         """
         if top_k <= 0:
             return []
-        tokens = sanitize_fts5_tokens(query)
-        if not tokens:
-            return []
-
-        chunks: list[RetrievedChunk] = []
-        with self._repo._lock:
-            if self._repo.fts5_enabled:
-                match_expr = build_safe_fts5_match_expr(tokens)
-                rows = self._repo._conn.execute(
-                    """
-                    SELECT k.*, bm25(kb_chunks_fts, 1.0, 2.0, 1.0) AS rank_score
-                    FROM kb_chunks_fts fts
-                    JOIN kb_chunks k ON k.id = fts.rowid
-                    WHERE kb_chunks_fts MATCH ? AND k.workspace_id = ?
-                    ORDER BY rank_score ASC, k.id ASC
-                    LIMIT ?
-                    """,
-                    (
-                        match_expr,
-                        workspace_id,
-                        max(top_k, top_k * 3) if self.embedding_provider else top_k,
-                    ),
-                ).fetchall()
-                for r in rows:
-                    score = round(max(0.0001, -float(r["rank_score"])), 4)
-                    src = str(r["source_file"])
-                    sec = str(r["section_title"])
-                    chunks.append(
-                        RetrievedChunk(
-                            chunk_id=int(r["id"]),
-                            workspace_id=str(r["workspace_id"] or "default"),
-                            source_file=src,
-                            section_title=sec,
-                            content=str(r["content"]),
-                            content_hash=str(r["content_hash"]),
-                            score=score,
-                            citation=f"{src}#{sec}",
-                        )
-                    )
-            else:
-                all_rows = self._repo._conn.execute(
-                    "SELECT * FROM kb_chunks WHERE workspace_id = ? ORDER BY id ASC",
-                    (workspace_id,),
-                ).fetchall()
-                scored: list[tuple[float, RetrievedChunk]] = []
-                for r in all_rows:
-                    src = str(r["source_file"])
-                    sec = str(r["section_title"])
-                    content = str(r["content"])
-                    sec_low = sec.lower()
-                    body_low = content.lower()
-                    score_val = sum(
-                        (2.0 if tok in sec_low else 0.0) + (1.0 if tok in body_low else 0.0)
-                        for tok in tokens
-                    )
-                    if score_val > 0.0:
-                        scored.append(
-                            (
-                                score_val,
-                                RetrievedChunk(
-                                    chunk_id=int(r["id"]),
-                                    workspace_id=str(r["workspace_id"] or "default"),
-                                    source_file=src,
-                                    section_title=sec,
-                                    content=content,
-                                    content_hash=str(r["content_hash"]),
-                                    score=round(score_val, 4),
-                                    citation=f"{src}#{sec}",
-                                ),
-                            )
-                        )
-                scored.sort(key=lambda item: item[0], reverse=True)
-                chunks = [item[1] for item in scored[:top_k]]
+        chunks = self._repo.retrieve_kb_chunks(
+            query=query,
+            top_k=top_k,
+            workspace_id=workspace_id,
+            candidate_multiplier=3 if self.embedding_provider else 1,
+        )
 
         if self.embedding_provider and chunks:
             q_vec = self.embedding_provider.embed(query)
@@ -491,50 +313,7 @@ class KnowledgeBaseIndex:
         preview_limit: int = 50,
         workspace_id: str = "default",
     ) -> KnowledgeBaseStatusResponse:
-        with self._repo._lock:
-            total_row = self._repo._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE workspace_id = ?",
-                (workspace_id,),
-            ).fetchone()
-            chunk_count = int(total_row["cnt"]) if total_row else 0
-            files = [
-                str(r["source_file"])
-                for r in self._repo._conn.execute(
-                    """
-                    SELECT DISTINCT source_file
-                    FROM kb_chunks
-                    WHERE workspace_id = ?
-                    ORDER BY source_file ASC
-                    """,
-                    (workspace_id,),
-                ).fetchall()
-            ]
-            rows = self._repo._conn.execute(
-                """
-                SELECT * FROM kb_chunks
-                WHERE workspace_id = ?
-                ORDER BY source_file ASC, id ASC
-                LIMIT ?
-                """,
-                (workspace_id, preview_limit),
-            ).fetchall()
-
-        chunks = [
-            RetrievedChunk(
-                chunk_id=int(r["id"]),
-                workspace_id=str(r["workspace_id"] or "default"),
-                source_file=str(r["source_file"]),
-                section_title=str(r["section_title"]),
-                content=str(r["content"]),
-                content_hash=str(r["content_hash"]),
-                score=1.0,
-                citation=f"{r['source_file']}#{r['section_title']}",
-            )
-            for r in rows
-        ]
-        return KnowledgeBaseStatusResponse(
-            chunk_count=chunk_count,
-            source_files=files,
-            fts5_enabled=self._repo.fts5_enabled,
-            chunks=chunks,
+        return self._repo.get_kb_status(
+            preview_limit=preview_limit,
+            workspace_id=workspace_id,
         )

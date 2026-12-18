@@ -11,7 +11,7 @@ import threading
 from abc import ABC, abstractmethod
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from app.models import (
     ALL_INTENTS,
@@ -24,9 +24,12 @@ from app.models import (
     EventStatus,
     FeedbackExample,
     IntakeEventRequest,
+    KnowledgeBaseStatusResponse,
     MetricsResponse,
     NotificationStatus,
     PriorInteractionSummary,
+    ReindexResponse,
+    RetrievedChunk,
     SenderHistorySummary,
     TokenUsage,
     TriageDecision,
@@ -37,6 +40,9 @@ from app.models import (
     utc_now,
     utc_now_iso,
 )
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 
 class EventNotFoundError(Exception):
@@ -449,6 +455,42 @@ class EventRepository(ABC):
         workspace_id: str = "default",
     ) -> MetricsResponse:
         """Aggregate pipeline observability, queue, DLQ, RAG, and cost telemetry metrics."""
+
+    @property
+    @abstractmethod
+    def fts_enabled(self) -> bool:
+        """Whether full-text search index is enabled in the active backend."""
+
+    @abstractmethod
+    def count_kb_chunks(self, workspace_id: str = "default") -> int:
+        """Count indexed knowledge-base chunks for workspace_id."""
+
+    @abstractmethod
+    def sync_kb_chunks(
+        self,
+        workspace_id: str,
+        desired_rows: list[tuple[str, str, str, str]],
+        source_files: list[str],
+    ) -> ReindexResponse:
+        """Idempotently sync knowledge-base chunks for workspace_id."""
+
+    @abstractmethod
+    def retrieve_kb_chunks(
+        self,
+        query: str,
+        top_k: int = 3,
+        workspace_id: str = "default",
+        candidate_multiplier: int = 1,
+    ) -> list[RetrievedChunk]:
+        """Search and rank top-K knowledge-base chunks for workspace_id."""
+
+    @abstractmethod
+    def get_kb_status(
+        self,
+        preview_limit: int = 50,
+        workspace_id: str = "default",
+    ) -> KnowledgeBaseStatusResponse:
+        """Return knowledge-base chunk count, source filenames, and preview chunks."""
 
     @abstractmethod
     def close(self) -> None:
@@ -2211,20 +2253,288 @@ class SQLiteEventRepository(EventRepository):
                 active_triage_provider=active_triage_provider,
             )
 
+    @property
+    def fts_enabled(self) -> bool:
+        return self.fts5_enabled
+
+    def count_kb_chunks(self, workspace_id: str = "default") -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE workspace_id = ?",
+                (workspace_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def _delete_kb_chunk_locked(self, row_id: int) -> None:
+        self._conn.execute("DELETE FROM kb_chunks WHERE id = ?", (row_id,))
+        if self.fts5_enabled:
+            self._conn.execute("DELETE FROM kb_chunks_fts WHERE rowid = ?", (row_id,))
+
+    def sync_kb_chunks(
+        self,
+        workspace_id: str,
+        desired_rows: list[tuple[str, str, str, str]],
+        source_files: list[str],
+    ) -> ReindexResponse:
+        now = utc_now_iso()
+        added = 0
+        updated = 0
+        removed = 0
+        unchanged = 0
+
+        with self._lock:
+            with self._conn:
+                existing = self._conn.execute(
+                    """
+                    SELECT id, source_file, section_title, content_hash
+                    FROM kb_chunks
+                    WHERE workspace_id = ?
+                    """,
+                    (workspace_id,),
+                ).fetchall()
+                existing_by_key: dict[tuple[str, str], tuple[int, str]] = {}
+                duplicates_to_delete: list[int] = []
+
+                for r in existing:
+                    key = (str(r["source_file"]), str(r["section_title"]))
+                    row_id = int(r["id"])
+                    if key in existing_by_key:
+                        duplicates_to_delete.append(row_id)
+                    else:
+                        existing_by_key[key] = (row_id, str(r["content_hash"]))
+
+                for dup_id in duplicates_to_delete:
+                    self._delete_kb_chunk_locked(dup_id)
+                    removed += 1
+
+                desired_keys: set[tuple[str, str]] = set()
+                for src, sec, content, content_hash in desired_rows:
+                    key = (src, sec)
+                    desired_keys.add(key)
+                    if key in existing_by_key:
+                        row_id, old_hash = existing_by_key[key]
+                        if old_hash == content_hash:
+                            unchanged += 1
+                            continue
+                        self._conn.execute(
+                            """
+                            UPDATE kb_chunks
+                            SET content = ?, content_hash = ?, updated_at = ?
+                            WHERE id = ? AND workspace_id = ?
+                            """,
+                            (content, content_hash, now, row_id, workspace_id),
+                        )
+                        if self.fts5_enabled:
+                            self._conn.execute(
+                                "DELETE FROM kb_chunks_fts WHERE rowid = ?",
+                                (row_id,),
+                            )
+                            self._conn.execute(
+                                """
+                                INSERT INTO kb_chunks_fts (rowid, source_file, section_title, content)
+                                VALUES (?, ?, ?, ?)
+                                """,
+                                (row_id, src, sec, content),
+                            )
+                        updated += 1
+                    else:
+                        cursor = self._conn.execute(
+                            """
+                            INSERT INTO kb_chunks (
+                                workspace_id, source_file, section_title, content,
+                                content_hash, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (workspace_id, src, sec, content, content_hash, now, now),
+                        )
+                        new_id = int(cursor.lastrowid)
+                        if self.fts5_enabled:
+                            self._conn.execute(
+                                """
+                                INSERT INTO kb_chunks_fts (rowid, source_file, section_title, content)
+                                VALUES (?, ?, ?, ?)
+                                """,
+                                (new_id, src, sec, content),
+                            )
+                        added += 1
+
+                for key, (row_id, _) in existing_by_key.items():
+                    if key not in desired_keys:
+                        self._delete_kb_chunk_locked(row_id)
+                        removed += 1
+
+                total_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE workspace_id = ?",
+                    (workspace_id,),
+                ).fetchone()
+                total_chunks = int(total_row["cnt"]) if total_row else 0
+
+        return ReindexResponse(
+            added=added,
+            updated=updated,
+            removed=removed,
+            unchanged=unchanged,
+            total_chunks=total_chunks,
+            source_files=source_files,
+        )
+
+    def retrieve_kb_chunks(
+        self,
+        query: str,
+        top_k: int = 3,
+        workspace_id: str = "default",
+        candidate_multiplier: int = 1,
+    ) -> list[RetrievedChunk]:
+        if top_k <= 0:
+            return []
+        tokens = sanitize_fts5_tokens(query)
+        if not tokens:
+            return []
+        fetch_limit = max(top_k, top_k * max(1, candidate_multiplier))
+        chunks: list[RetrievedChunk] = []
+
+        with self._lock:
+            if self.fts5_enabled:
+                match_expr = build_safe_fts5_match_expr(tokens)
+                rows = self._conn.execute(
+                    """
+                    SELECT k.*, bm25(kb_chunks_fts, 1.0, 2.0, 1.0) AS rank_score
+                    FROM kb_chunks_fts fts
+                    JOIN kb_chunks k ON k.id = fts.rowid
+                    WHERE kb_chunks_fts MATCH ? AND k.workspace_id = ?
+                    ORDER BY rank_score ASC, k.id ASC
+                    LIMIT ?
+                    """,
+                    (match_expr, workspace_id, fetch_limit),
+                ).fetchall()
+                for r in rows:
+                    score = round(max(0.0001, -float(r["rank_score"])), 4)
+                    src = str(r["source_file"])
+                    sec = str(r["section_title"])
+                    chunks.append(
+                        RetrievedChunk(
+                            chunk_id=int(r["id"]),
+                            workspace_id=str(r["workspace_id"] or "default"),
+                            source_file=src,
+                            section_title=sec,
+                            content=str(r["content"]),
+                            content_hash=str(r["content_hash"]),
+                            score=score,
+                            citation=f"{src}#{sec}",
+                        )
+                    )
+            else:
+                all_rows = self._conn.execute(
+                    "SELECT * FROM kb_chunks WHERE workspace_id = ? ORDER BY id ASC",
+                    (workspace_id,),
+                ).fetchall()
+                scored: list[tuple[float, RetrievedChunk]] = []
+                for r in all_rows:
+                    src = str(r["source_file"])
+                    sec = str(r["section_title"])
+                    content = str(r["content"])
+                    sec_low = sec.lower()
+                    body_low = content.lower()
+                    score_val = sum(
+                        (2.0 if tok in sec_low else 0.0) + (1.0 if tok in body_low else 0.0)
+                        for tok in tokens
+                    )
+                    if score_val > 0.0:
+                        scored.append(
+                            (
+                                score_val,
+                                RetrievedChunk(
+                                    chunk_id=int(r["id"]),
+                                    workspace_id=str(r["workspace_id"] or "default"),
+                                    source_file=src,
+                                    section_title=sec,
+                                    content=content,
+                                    content_hash=str(r["content_hash"]),
+                                    score=round(score_val, 4),
+                                    citation=f"{src}#{sec}",
+                                ),
+                            )
+                        )
+                scored.sort(key=lambda item: item[0], reverse=True)
+                chunks = [item[1] for item in scored[:fetch_limit]]
+        return chunks
+
+    def get_kb_status(
+        self,
+        preview_limit: int = 50,
+        workspace_id: str = "default",
+    ) -> KnowledgeBaseStatusResponse:
+        with self._lock:
+            total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM kb_chunks WHERE workspace_id = ?",
+                (workspace_id,),
+            ).fetchone()
+            chunk_count = int(total_row["cnt"]) if total_row else 0
+            files = [
+                str(r["source_file"])
+                for r in self._conn.execute(
+                    """
+                    SELECT DISTINCT source_file
+                    FROM kb_chunks
+                    WHERE workspace_id = ?
+                    ORDER BY source_file ASC
+                    """,
+                    (workspace_id,),
+                ).fetchall()
+            ]
+            rows = self._conn.execute(
+                """
+                SELECT * FROM kb_chunks
+                WHERE workspace_id = ?
+                ORDER BY source_file ASC, id ASC
+                LIMIT ?
+                """,
+                (workspace_id, preview_limit),
+            ).fetchall()
+
+        chunks = [
+            RetrievedChunk(
+                chunk_id=int(r["id"]),
+                workspace_id=str(r["workspace_id"] or "default"),
+                source_file=str(r["source_file"]),
+                section_title=str(r["section_title"]),
+                content=str(r["content"]),
+                content_hash=str(r["content_hash"]),
+                score=1.0,
+                citation=f"{r['source_file']}#{r['section_title']}",
+            )
+            for r in rows
+        ]
+        return KnowledgeBaseStatusResponse(
+            chunk_count=chunk_count,
+            source_files=files,
+            fts5_enabled=self.fts5_enabled,
+            chunks=chunks,
+        )
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
 
-def create_repository(database_path: str = "data/triagepulse.db") -> EventRepository:
+def create_repository(
+    database_target: str | Settings = "data/triagepulse.db",
+    unpooled_url: str = "",
+) -> EventRepository:
     """
-    Repository factory.
+    Repository factory routing postgresql:// / postgres:// URLs to Neon Postgres
+    (PostgresEventRepository) and local paths to SQLiteEventRepository.
+    """
+    if isinstance(database_target, str):
+        dsn = database_target.strip() or "data/triagepulse.db"
+        unpooled = unpooled_url.strip()
+    else:
+        dsn = (database_target.database_url or "").strip() or database_target.database_path
+        unpooled = (database_target.database_url_unpooled or "").strip() or unpooled_url.strip()
 
-    To swap in Postgres later, route `postgresql://` URLs here to a
-    `PostgresEventRepository` implementing `EventRepository`.
-    """
-    if database_path.startswith(("postgres://", "postgresql://")):
-        raise NotImplementedError(
-            "PostgresEventRepository is not wired yet; implement EventRepository for Postgres here."
-        )
-    return SQLiteEventRepository(database_path)
+    if dsn.startswith(("postgres://", "postgresql://")):
+        from app.db_postgres import PostgresEventRepository
+
+        return PostgresEventRepository(dsn=dsn, unpooled_dsn=unpooled or None)
+    return SQLiteEventRepository(dsn)

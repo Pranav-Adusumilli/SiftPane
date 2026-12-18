@@ -109,6 +109,11 @@
     lastSubmittedReq: null,
     searchTimer: null,
     sse: null,
+    sseAbort: null,
+    workspaceId: "default",
+    workspaceApiKey: "",
+    workspaceName: "Public Sandbox",
+    pendingCreatedWs: null,
   };
 
   function $(id) {
@@ -186,8 +191,21 @@
     }, 4200);
   }
 
+  function workspaceAuthHeaders(baseHeaders) {
+    var headers = Object.assign({}, baseHeaders || {});
+    if (state.workspaceId && state.workspaceId !== "default" && state.workspaceApiKey) {
+      headers["X-API-Key"] = state.workspaceApiKey;
+      headers["X-Workspace-Id"] = state.workspaceId;
+    }
+    return headers;
+  }
+
   function apiJson(url, opts) {
-    return fetch(url, opts).then(function (res) {
+    var reqOpts = Object.assign({}, opts || {});
+    if (url !== "/workspaces") {
+      reqOpts.headers = workspaceAuthHeaders(reqOpts.headers);
+    }
+    return fetch(url, reqOpts).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
         if (!res.ok) {
           var detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || "Request failed");
@@ -196,6 +214,117 @@
         return data;
       });
     });
+  }
+
+  function saveWorkspaceCredentials(wsId, apiKey, name) {
+    state.workspaceId = wsId || "default";
+    state.workspaceApiKey = wsId && wsId !== "default" ? (apiKey || "") : "";
+    state.workspaceName = name || (state.workspaceId === "default" ? "Public Sandbox" : state.workspaceId);
+    try {
+      if (state.workspaceId === "default") {
+        localStorage.removeItem("siftpane_ws_id");
+        localStorage.removeItem("siftpane_ws_key");
+        localStorage.removeItem("siftpane_ws_name");
+      } else {
+        localStorage.setItem("siftpane_ws_id", state.workspaceId);
+        localStorage.setItem("siftpane_ws_key", state.workspaceApiKey);
+        localStorage.setItem("siftpane_ws_name", state.workspaceName);
+      }
+    } catch (_e) {
+      // ignore storage failures
+    }
+  }
+
+  function updateWorkspaceUiChrome() {
+    var isDefault = !state.workspaceId || state.workspaceId === "default";
+    var bannerDismissed = false;
+    try {
+      bannerDismissed = localStorage.getItem("siftpane_banner_dismissed") === "true";
+    } catch (_e) {
+      bannerDismissed = false;
+    }
+    $("sandboxBanner").hidden = !isDefault || bannerDismissed;
+    $("workspaceIndicatorDot").className = isDefault ? "dot dot-gray" : "dot dot-green";
+    $("workspaceIndicatorLabel").textContent = isDefault
+      ? "Public Sandbox"
+      : (state.workspaceName || state.workspaceId);
+    refreshWidgetSnippet();
+  }
+
+  function refreshWidgetSnippet() {
+    var origin = window.location.origin;
+    var endpoint = state.workspaceId && state.workspaceId !== "default"
+      ? origin + "/w/" + encodeURIComponent(state.workspaceId) + "/intake"
+      : origin + "/webhooks/intake";
+    if ($("widgetEmbedCode")) {
+      $("widgetEmbedCode").textContent =
+        '<script src="' + origin + '/widget.js" data-endpoint="' + endpoint + '"></script>';
+    }
+    var demoFrame = document.querySelector(".widget-iframe");
+    if (demoFrame) {
+      var demoSrc = state.workspaceId && state.workspaceId !== "default"
+        ? "/widget/demo?workspace_id=" + encodeURIComponent(state.workspaceId)
+        : "/widget/demo";
+      if (demoFrame.getAttribute("src") !== demoSrc) {
+        demoFrame.setAttribute("src", demoSrc);
+      }
+    }
+  }
+
+  function openCreateWsModal() {
+    $("createWsForm").hidden = false;
+    $("createWsResultBox").hidden = true;
+    $("createWsNameInput").value = "";
+    $("createWorkspaceModal").hidden = false;
+    $("createWsNameInput").focus();
+  }
+
+  function openSwitchWsModal() {
+    $("switchWsIdInput").value = state.workspaceId !== "default" ? state.workspaceId : "";
+    $("switchWsKeyInput").value = "";
+    $("switchWorkspaceModal").hidden = false;
+    $("switchWsIdInput").focus();
+  }
+
+  function initWorkspaceSession() {
+    try {
+      var savedId = localStorage.getItem("siftpane_ws_id");
+      var savedKey = localStorage.getItem("siftpane_ws_key");
+      var savedName = localStorage.getItem("siftpane_ws_name");
+      if (savedId && savedId !== "default" && savedKey) {
+        state.workspaceId = savedId;
+        state.workspaceApiKey = savedKey;
+        state.workspaceName = savedName || savedId;
+      }
+    } catch (_e) {
+      // ignore storage errors
+    }
+    updateWorkspaceUiChrome();
+    try {
+      var params = new URLSearchParams(window.location.search);
+      if (params.get("action") === "create-workspace") {
+        openCreateWsModal();
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState({}, "", window.location.pathname);
+        }
+      }
+    } catch (_e2) {
+      // ignore URLSearchParams errors
+    }
+  }
+
+  function reloadWorkspaceSession() {
+    state.selectedEventId = null;
+    state.selectedDetail = null;
+    showEmptyDetail();
+    updateWorkspaceUiChrome();
+    connectSse();
+    loadHealthStatus();
+    loadMetrics();
+    loadEvents();
+    if (state.view === "kb") loadKbDocs();
+    if (state.view === "dlq") loadDlqTable();
+    if (state.view === "settings") loadRuntimeSettings();
   }
 
   /* Theme Persistence */
@@ -249,9 +378,7 @@
     } else if (viewName === "kb") {
       loadKbDocs();
     } else if (viewName === "widget") {
-      var origin = window.location.origin;
-      $("widgetEmbedCode").textContent =
-        '<script src="' + origin + '/widget.js" data-endpoint="' + origin + '/webhooks/intake"></script>';
+      refreshWidgetSnippet();
       loadHealthStatus();
     } else if (viewName === "analytics") {
       loadMetrics();
@@ -1163,8 +1290,11 @@
         payload: { From: fromVal, Subject: subject || "(no subject)", TextBody: body, MessageID: externalId },
       };
     }
+    var defaultEndpoint = state.workspaceId && state.workspaceId !== "default"
+      ? "/w/" + encodeURIComponent(state.workspaceId) + "/intake"
+      : "/webhooks/intake";
     return {
-      endpoint: "/webhooks/intake",
+      endpoint: defaultEndpoint,
       headers: { "Content-Type": "application/json" },
       payload: { source: source, external_id: externalId, sender_name: senderName, sender_email: senderEmail, subject: subject, body: body, metadata: { submitted_from: "ui_simulator" } },
     };
@@ -1197,13 +1327,102 @@
   }
 
   /* Real-Time SSE */
+  function handleSseFrame(eventType, rawData) {
+    var parsed = null;
+    try { parsed = JSON.parse(rawData); } catch (_e) { parsed = null; }
+    loadMetrics();
+    if (state.view === "inbox" || state.view === "all") {
+      loadEvents();
+      if (parsed && parsed.event_id && parsed.event_id === state.selectedEventId) {
+        var editing = document.activeElement && document.activeElement.id === "composerTextarea";
+        if (!editing) loadEventDetail(parsed.event_id);
+      }
+    } else if (state.view === "dlq") {
+      loadDlqTable();
+    }
+  }
+
+  function connectFetchSse() {
+    if (state.sseAbort) {
+      state.sseAbort.abort();
+      state.sseAbort = null;
+    }
+    var ctrl = new AbortController();
+    state.sseAbort = ctrl;
+    var activeWsId = state.workspaceId;
+
+    fetch("/events/stream", {
+      headers: workspaceAuthHeaders(),
+      signal: ctrl.signal,
+    })
+      .then(function (res) {
+        if (!res.ok || !res.body) throw new Error("SSE HTTP " + res.status);
+        $("sseDot").className = "dot dot-green";
+        $("sseStatusText").textContent = "Connected";
+        $("connStatusCard").classList.remove("reconnecting");
+
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder("utf-8");
+        var buffer = "";
+
+        function pump() {
+          return reader.read().then(function (chunk) {
+            if (chunk.done) throw new Error("SSE closed");
+            buffer += decoder.decode(chunk.value, { stream: true });
+            var blocks = buffer.split("\n\n");
+            buffer = blocks.pop() || "";
+            blocks.forEach(function (blk) {
+              var evType = "message";
+              var dataLines = [];
+              blk.split("\n").forEach(function (line) {
+                if (line.indexOf("event:") === 0) {
+                  evType = line.slice(6).trim();
+                } else if (line.indexOf("data:") === 0) {
+                  dataLines.push(line.slice(5).trim());
+                }
+              });
+              if (dataLines.length && ["event_queued", "event_triaged", "event_approved", "event_rejected", "event_dlq"].indexOf(evType) !== -1) {
+                handleSseFrame(evType, dataLines.join("\n"));
+              }
+            });
+            return pump();
+          });
+        }
+        return pump();
+      })
+      .catch(function (err) {
+        if (err && err.name === "AbortError") return;
+        $("sseDot").className = "dot dot-amber";
+        $("sseStatusText").textContent = "Reconnecting";
+        $("connStatusCard").classList.add("reconnecting");
+        setTimeout(function () {
+          if (state.workspaceId === activeWsId && state.workspaceApiKey) {
+            connectSse();
+          }
+        }, 2000);
+      });
+  }
+
   function connectSse() {
+    if (state.sse) {
+      state.sse.close();
+      state.sse = null;
+    }
+    if (state.sseAbort) {
+      state.sseAbort.abort();
+      state.sseAbort = null;
+    }
+
+    if (state.workspaceId && state.workspaceId !== "default" && state.workspaceApiKey) {
+      connectFetchSse();
+      return;
+    }
+
     if (typeof EventSource === "undefined") {
       $("sseDot").className = "dot dot-amber";
       $("sseStatusText").textContent = "Polling";
       return;
     }
-    if (state.sse) state.sse.close();
     var es = new EventSource("/events/stream");
     state.sse = es;
 
@@ -1220,18 +1439,7 @@
     };
 
     var onSse = function (evt) {
-      var parsed = null;
-      try { parsed = JSON.parse(evt.data); } catch (_e) { parsed = null; }
-      loadMetrics();
-      if (state.view === "inbox" || state.view === "all") {
-        loadEvents();
-        if (parsed && parsed.event_id && parsed.event_id === state.selectedEventId) {
-          var editing = document.activeElement && document.activeElement.id === "composerTextarea";
-          if (!editing) loadEventDetail(parsed.event_id);
-        }
-      } else if (state.view === "dlq") {
-        loadDlqTable();
-      }
+      handleSseFrame(evt.type, evt.data);
     };
 
     ["event_queued", "event_triaged", "event_approved", "event_rejected", "event_dlq"].forEach(function (t) {
@@ -1276,6 +1484,99 @@
     });
     $("shortcutsCloseBtn").addEventListener("click", function () {
       $("shortcutsModal").hidden = true;
+    });
+
+    $("bannerCreateWsBtn").addEventListener("click", openCreateWsModal);
+    $("bannerSwitchWsBtn").addEventListener("click", openSwitchWsModal);
+    $("dismissSandboxBannerBtn").addEventListener("click", function () {
+      $("sandboxBanner").hidden = true;
+      try { localStorage.setItem("siftpane_banner_dismissed", "true"); } catch (_e) { /* noop */ }
+    });
+    $("workspaceIndicatorBtn").addEventListener("click", function () {
+      if (state.workspaceId === "default") {
+        openCreateWsModal();
+      } else {
+        openSwitchWsModal();
+      }
+    });
+    $("createWsCloseBtn").addEventListener("click", function () { $("createWorkspaceModal").hidden = true; });
+    $("createWsSwitchOpenBtn").addEventListener("click", function () {
+      $("createWorkspaceModal").hidden = true;
+      openSwitchWsModal();
+    });
+    $("switchWsCloseBtn").addEventListener("click", function () { $("switchWorkspaceModal").hidden = true; });
+
+    $("createWsForm").addEventListener("submit", function (evt) {
+      evt.preventDefault();
+      var wsName = $("createWsNameInput").value.trim();
+      if (!wsName) return;
+      $("createWsSubmitBtn").disabled = true;
+      apiJson("/workspaces", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: wsName }),
+      })
+        .then(function (created) {
+          state.pendingCreatedWs = created;
+          saveWorkspaceCredentials(created.workspace_id, created.api_key, created.name);
+          $("createdWsIdVal").value = created.workspace_id;
+          $("createdWsKeyVal").value = created.api_key;
+          $("createWsForm").hidden = true;
+          $("createWsResultBox").hidden = false;
+          showToast("Workspace created: " + created.workspace_id, "ok");
+        })
+        .catch(function (err) {
+          showToast(err.message, "err");
+        })
+        .finally(function () {
+          $("createWsSubmitBtn").disabled = false;
+        });
+    });
+
+    $("copyCreatedWsIdBtn").addEventListener("click", function () {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText($("createdWsIdVal").value).then(function () {
+          showToast("Workspace ID copied", "ok");
+        });
+      }
+    });
+    $("copyCreatedWsKeyBtn").addEventListener("click", function () {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText($("createdWsKeyVal").value).then(function () {
+          showToast("API Key copied", "ok");
+        });
+      }
+    });
+    $("enterCreatedWsBtn").addEventListener("click", function () {
+      $("createWorkspaceModal").hidden = true;
+      reloadWorkspaceSession();
+    });
+
+    $("switchWsForm").addEventListener("submit", function (evt) {
+      evt.preventDefault();
+      var wsId = $("switchWsIdInput").value.trim();
+      var wsKey = $("switchWsKeyInput").value.trim();
+      if (!wsId || !wsKey) return;
+      fetch("/metrics", {
+        headers: { "X-API-Key": wsKey, "X-Workspace-Id": wsId },
+      })
+        .then(function (res) {
+          if (!res.ok) throw new Error("Invalid workspace ID or API key");
+          saveWorkspaceCredentials(wsId, wsKey, wsId);
+          $("switchWorkspaceModal").hidden = true;
+          showToast("Switched to workspace " + wsId, "ok");
+          reloadWorkspaceSession();
+        })
+        .catch(function (err) {
+          showToast(err.message, "err");
+        });
+    });
+
+    $("switchToSandboxBtn").addEventListener("click", function () {
+      saveWorkspaceCredentials("default", "", "Public Sandbox");
+      $("switchWorkspaceModal").hidden = true;
+      showToast("Returned to Public Sandbox", "ok");
+      reloadWorkspaceSession();
     });
 
     document.querySelectorAll("#statusPillBar .filter-pill").forEach(function (pill) {
@@ -1379,6 +1680,8 @@
         $("shortcutsModal").hidden = true;
         $("rejectModal").hidden = true;
         $("kbNewModal").hidden = true;
+        $("createWorkspaceModal").hidden = true;
+        $("switchWorkspaceModal").hidden = true;
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         return;
       }
@@ -1446,6 +1749,7 @@
   initTheme();
   initOsShortcuts();
   bindEvents();
+  initWorkspaceSession();
   applyPreset("project");
   loadHealthStatus();
   loadMetrics();

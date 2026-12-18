@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SiftPane — Intelligent Inquiry Triage</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg" />
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
 <body>
@@ -119,6 +120,10 @@
         </div>
 
         <div class="topbar-actions">
+          <button type="button" class="ws-pill-btn" id="workspaceIndicatorBtn" title="Manage or switch workspace">
+            <span class="dot dot-gray" id="workspaceIndicatorDot"></span>
+            <span id="workspaceIndicatorLabel">Public Sandbox</span>
+          </button>
           <button type="button" id="refreshAllBtn" title="Refresh inbox">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             <span>Refresh</span>
@@ -128,6 +133,16 @@
           </button>
         </div>
       </header>
+
+      <!-- Public Sandbox Banner (dismissible when on default workspace) -->
+      <div class="sandbox-banner" id="sandboxBanner">
+        <div class="sandbox-banner-text">
+          <strong>Public Sandbox</strong> (shared demo &mdash; don&rsquo;t paste real secrets) &middot;
+          <button type="button" class="inline-link-btn" id="bannerCreateWsBtn">Create Private Workspace</button> &middot;
+          <button type="button" class="inline-link-btn" id="bannerSwitchWsBtn">Switch Workspace</button>
+        </div>
+        <button type="button" class="btn-sm" id="dismissSandboxBannerBtn" title="Dismiss banner">&times;</button>
+      </div>
 
       <!-- Workspace Root -->
       <main class="workspace-root">
@@ -535,6 +550,77 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
           <button type="submit" class="btn-cta">Create &amp; Reindex</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Create Private Workspace Modal -->
+  <div class="modal-backdrop" id="createWorkspaceModal" hidden>
+    <div class="modal-card" role="dialog" aria-label="Create Private Workspace">
+      <div class="modal-head">
+        <h3>Create Private Workspace</h3>
+        <button type="button" class="btn-sm" id="createWsCloseBtn">Esc</button>
+      </div>
+      <div class="modal-body">
+        <form id="createWsForm">
+          <div class="field">
+            <label for="createWsNameInput">Workspace Name</label>
+            <input id="createWsNameInput" placeholder="Acme Revenue Ops" maxlength="120" required />
+          </div>
+          <div class="composer-actions" style="justify-content:flex-end;margin-top:10px;">
+            <button type="button" id="createWsSwitchOpenBtn">Have a key? Switch</button>
+            <button type="submit" class="btn-cta" id="createWsSubmitBtn">Create Workspace</button>
+          </div>
+        </form>
+
+        <div id="createWsResultBox" hidden>
+          <div class="alert-banner warn" style="margin-bottom:10px;">
+            <strong>Save this key now &mdash; it won&rsquo;t be shown again.</strong>
+          </div>
+          <div class="field">
+            <label>Workspace ID</label>
+            <div class="inline-copy-row">
+              <input id="createdWsIdVal" class="mono" readonly />
+              <button type="button" class="btn-sm" id="copyCreatedWsIdBtn">Copy</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>Workspace API Key</label>
+            <div class="inline-copy-row">
+              <input id="createdWsKeyVal" class="mono" readonly />
+              <button type="button" class="btn-sm" id="copyCreatedWsKeyBtn">Copy</button>
+            </div>
+          </div>
+          <div class="composer-actions" style="justify-content:flex-end;margin-top:10px;">
+            <button type="button" class="btn-cta" id="enterCreatedWsBtn">Switch to Workspace</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Switch Workspace Modal -->
+  <div class="modal-backdrop" id="switchWorkspaceModal" hidden>
+    <div class="modal-card" role="dialog" aria-label="Switch Workspace">
+      <div class="modal-head">
+        <h3>Switch Workspace</h3>
+        <button type="button" class="btn-sm" id="switchWsCloseBtn">Esc</button>
+      </div>
+      <div class="modal-body">
+        <form id="switchWsForm">
+          <div class="field">
+            <label for="switchWsIdInput">Workspace ID</label>
+            <input id="switchWsIdInput" class="mono" placeholder="ws_..." required />
+          </div>
+          <div class="field">
+            <label for="switchWsKeyInput">Workspace API Key</label>
+            <input id="switchWsKeyInput" type="password" class="mono" placeholder="sp_live_..." required />
+          </div>
+          <div class="composer-actions" style="justify-content:space-between;margin-top:10px;">
+            <button type="button" id="switchToSandboxBtn">Return to Public Sandbox</button>
+            <button type="submit" class="btn-cta">Connect Workspace</button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
 

@@ -14,7 +14,7 @@ import httpx
 
 from app.config import Settings
 from app.context import ContextEnricher
-from app.db import SQLiteEventRepository, create_repository
+from app.db import create_repository
 from app.evals import EvalRunner, format_eval_markdown, format_eval_table
 from app.executors import ActionDispatcher
 from app.gmail_poller import GmailImapPoller, GmailSyncError
@@ -107,13 +107,10 @@ class _BrokenMockProvider(LLMProvider):
 @contextmanager
 def _local_pipeline(db_path: str | None) -> Iterator[TriagePipeline]:
     settings = Settings.from_env()
-    resolved_db = db_path or settings.database_path
-    repo = create_repository(resolved_db)
+    repo = create_repository(db_path or settings)
     try:
-        kb_index: KnowledgeBaseIndex | None = None
-        if isinstance(repo, SQLiteEventRepository):
-            kb_index = KnowledgeBaseIndex(kb_dir=settings.knowledge_base_dir, repo=repo)
-            kb_index.ensure_indexed()
+        kb_index = KnowledgeBaseIndex(kb_dir=settings.knowledge_base_dir, repo=repo)
+        kb_index.ensure_indexed()
         enricher = ContextEnricher(
             repo=repo,
             kb_index=kb_index,
@@ -243,7 +240,7 @@ def cmd_test_idempotency(args: argparse.Namespace) -> int:
 
 def cmd_simulate_failure(args: argparse.Namespace) -> int:
     settings = Settings.from_env()
-    repo = create_repository(args.db or settings.database_path)
+    repo = create_repository(args.db or settings)
     try:
         broken_pipeline = TriagePipeline(
             repo=repo,
@@ -362,9 +359,8 @@ def cmd_kb_reindex(args: argparse.Namespace) -> int:
             data = resp.json()
     else:
         settings = Settings.from_env()
-        repo = create_repository(args.db or settings.database_path)
+        repo = create_repository(args.db or settings)
         try:
-            assert isinstance(repo, SQLiteEventRepository)
             kb = KnowledgeBaseIndex(kb_dir=settings.knowledge_base_dir, repo=repo)
             data = kb.reindex().model_dump()
         finally:

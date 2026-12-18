@@ -183,3 +183,24 @@ Run the automated evaluation harness and full test suite:
 python cli.py eval --format table
 pytest -v -s
 ```
+
+---
+
+## Deploy for $0/month (Render Free + Neon Free)
+
+SiftPane is pre-configured with [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore), and [`render.yaml`](render.yaml) so you can run a public landing page (`/`), live auto-seeded sandbox & multi-tenant inbox (`/app`), and Neon Serverless Postgres persistence on free tiers:
+
+1. **Provision Neon Postgres (Free tier, Singapore region `aws-ap-southeast-1`):**
+   - Copy the pooled `DATABASE_URL` (`postgres://...?-pooler...&sslmode=require`) from your Neon project.
+   - Co-locating Render (`region: singapore`) with Neon (`aws-ap-southeast-1`) avoids cross-region database round-trip latency.
+2. **Create a Render Blueprint (`render.yaml`):**
+   - Connect this repository in Render -> **New +** -> **Blueprint** (selects `plan: free`, `runtime: docker`, `region: singapore`, `healthCheckPath: /health`).
+   - Set the prompted environment secrets:
+     - `DATABASE_URL`: your Neon Postgres connection string
+     - `ADMIN_API_KEY`: strong random key protecting `default` sandbox admin endpoints
+     - `ENCRYPTION_KEY`: 32-byte URL-safe base64 Fernet key (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`) for BYOK workspace API keys
+     - `RESEND_API_KEY` *(optional)*: use Resend HTTPS API for live outbound replies (recommended on cloud free tiers where outbound SMTP ports like `587` may be blocked)
+3. **First Boot & Multi-Tenant Flow:**
+   - `SANDBOX_AUTOSEED=true` automatically seeds 4 demo inquiries into the shared `'default'` sandbox on first startup.
+   - Visitors land on `/` (*"Human-in-the-loop AI triage for Gmail, website forms, and GitHub"*), can explore the Public Sandbox at `/app`, or create an isolated private workspace (`/app?action=create-workspace`) with its own `/w/{workspace_id}/intake` embeddable widget and encrypted BYOK key.
+

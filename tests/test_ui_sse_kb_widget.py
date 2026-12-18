@@ -43,7 +43,7 @@ def test_static_ui_assets_widget_csp_and_scoped_cors(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         # 1. Modular HTML, CSS, JS assets
-        html_res = client.get("/")
+        html_res = client.get("/app")
         assert html_res.status_code == 200
         assert "text/html" in html_res.headers["content-type"]
         assert html_res.headers["x-frame-options"] == "DENY"

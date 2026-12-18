@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -107,6 +108,9 @@ class Settings:
     app_name: str = "SiftPane"
     app_env: str = "development"
     database_path: str = "data/triagepulse.db"
+    database_url: str = ""
+    database_url_unpooled: str = ""
+    sandbox_autoseed: bool = False
     log_level: str = "INFO"
 
     # Async outbox & lease-based background worker settings
@@ -173,18 +177,37 @@ class Settings:
     @classmethod
     def from_env(cls, dotenv_path: Path | None = None) -> Settings:
         """Construct Settings from environment variables and optional .env file."""
+        in_pytest = "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ
+        preexisting_db_url = os.getenv("DATABASE_URL")
+        preexisting_db_unpooled = os.getenv("DATABASE_URL_UNPOOLED")
         _load_dotenv_if_present(dotenv_path)
+
+        # Keep pytest offline on SQLite even when local .env contains a live Neon DATABASE_URL,
+        # unless a test explicitly sets DATABASE_URL in process env before calling from_env().
+        resolved_db_url = (
+            (preexisting_db_url or "").strip()
+            if in_pytest
+            else os.getenv("DATABASE_URL", "").strip()
+        )
+        resolved_db_unpooled = (
+            (preexisting_db_unpooled or "").strip()
+            if in_pytest
+            else os.getenv("DATABASE_URL_UNPOOLED", "").strip()
+        )
+
         gmail_user = os.getenv("GMAIL_IMAP_USER", "").strip()
         raw_gmail_interval = os.getenv("GMAIL_AUTO_SYNC_INTERVAL_SECONDS")
         if raw_gmail_interval is not None and raw_gmail_interval.strip() != "":
             gmail_auto_sync_interval = max(0, int(raw_gmail_interval.strip()))
         else:
-            in_pytest = "PYTEST_CURRENT_TEST" in os.environ
             gmail_auto_sync_interval = 45 if (gmail_user and not in_pytest) else 0
         return cls(
             app_name=os.getenv("APP_NAME", "SiftPane"),
             app_env=os.getenv("APP_ENV", "development"),
             database_path=os.getenv("DATABASE_PATH", "data/triagepulse.db"),
+            database_url=resolved_db_url,
+            database_url_unpooled=resolved_db_unpooled,
+            sandbox_autoseed=_env_bool("SANDBOX_AUTOSEED", False),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             async_intake_enabled=_env_bool("ASYNC_INTAKE_ENABLED", True),
             worker_concurrency=max(1, int(os.getenv("WORKER_CONCURRENCY", "2"))),

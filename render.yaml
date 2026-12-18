@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: siftpane
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_NAME
+        value: SiftPane
+      - key: APP_ENV
+        value: production
+      - key: ASYNC_INTAKE_ENABLED
+        value: "true"
+      - key: SANDBOX_AUTOSEED
+        value: "true"
+      - key: ACTIONS_DRY_RUN
+        value: "true"
+      - key: LLM_PROVIDER
+        value: fallback
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false

@@ -279,7 +279,7 @@ def test_outbound_executors_dry_run_hitl_gate_and_strict_idempotency(tmp_path: P
         assert detail_res.status_code == 200
         assert len(detail_res.json()["action_executions"]) == 2
 
-        ui_res = client.get("/")
+        ui_res = client.get("/app")
         assert ui_res.status_code == 200
         assert "GitHub Issue" in ui_res.text
         assert "Inbound Email" in ui_res.text

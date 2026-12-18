@@ -272,7 +272,7 @@ def test_gmail_poller_password_redaction_ssrf_and_api_endpoint(tmp_path: Path) -
         assert "GMAIL_IMAP_USER" in res_400.json()["detail"]
 
         # Dashboard renders Sync Gmail button cleanly
-        ui_html = client.get("/").text
+        ui_html = client.get("/app").text
         assert "Sync Gmail" in ui_html
         assert "syncGmailInbox" in ui_html
 
