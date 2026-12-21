@@ -211,18 +211,53 @@
     if (url !== "/workspaces") {
       reqOpts.headers = workspaceAuthHeaders(reqOpts.headers);
     }
-    return fetch(url, reqOpts).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        if (!res.ok) {
-          var detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || "Request failed");
-          var err = new Error(detail);
-          err.status = res.status;
-          err.isSandboxReadOnly = res.status === 403 && detail.indexOf("Public sandbox is read-only") !== -1;
+    var method = String(reqOpts.method || "GET").toUpperCase();
+    var canRetry = method === "GET";
+    var backoffMs = [1500, 3000, 5000];
+    var notifiedWake = false;
+
+    function attemptFetch(attempt) {
+      return fetch(url, reqOpts)
+        .then(function (res) {
+          if (canRetry && (res.status === 502 || res.status === 503 || res.status === 504) && attempt < backoffMs.length) {
+            if (!notifiedWake) {
+              notifiedWake = true;
+              showToast("Waking SiftPane service, retrying...", "warn");
+            }
+            return new Promise(function (resolve) {
+              setTimeout(function () { resolve(attemptFetch(attempt + 1)); }, backoffMs[attempt]);
+            });
+          }
+          return res.json().catch(function () { return {}; }).then(function (data) {
+            if (!res.ok) {
+              var detail = typeof data.detail === "string"
+                ? data.detail
+                : data.detail
+                ? JSON.stringify(data.detail)
+                : ("HTTP " + res.status + " (service unavailable or waking)");
+              var err = new Error(detail);
+              err.status = res.status;
+              err.isSandboxReadOnly = res.status === 403 && detail.indexOf("Public sandbox is read-only") !== -1;
+              throw err;
+            }
+            return data;
+          });
+        })
+        .catch(function (err) {
+          if (canRetry && !(err && typeof err.status === "number") && attempt < backoffMs.length) {
+            if (!notifiedWake) {
+              notifiedWake = true;
+              showToast("Waking SiftPane service, retrying...", "warn");
+            }
+            return new Promise(function (resolve) {
+              setTimeout(function () { resolve(attemptFetch(attempt + 1)); }, backoffMs[attempt]);
+            });
+          }
           throw err;
-        }
-        return data;
-      });
-    });
+        });
+    }
+
+    return attemptFetch(0);
   }
 
   function saveWorkspaceCredentials(wsId, apiKey, name) {

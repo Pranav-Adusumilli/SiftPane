@@ -117,6 +117,7 @@ class Settings:
     async_intake_enabled: bool = True
     worker_concurrency: int = 2
     worker_poll_interval_ms: int = 250
+    worker_idle_poll_seconds: float = 0.0
     job_lease_seconds: float = 30.0
     max_retry_attempts: int = 3
     backoff_base_seconds: float = 1.0
@@ -203,6 +204,13 @@ class Settings:
             gmail_auto_sync_interval = max(0, int(raw_gmail_interval.strip()))
         else:
             gmail_auto_sync_interval = 45 if (gmail_user and not in_pytest) else 0
+        raw_idle_poll = os.getenv("WORKER_IDLE_POLL_SECONDS")
+        if raw_idle_poll is not None and raw_idle_poll.strip() != "":
+            worker_idle_poll = max(0.0, float(raw_idle_poll.strip()))
+        else:
+            worker_idle_poll = (
+                360.0 if resolved_db_url.startswith(("postgres://", "postgresql://")) else 0.0
+            )
         return cls(
             app_name=os.getenv("APP_NAME", "SiftPane"),
             app_env=os.getenv("APP_ENV", "development"),
@@ -214,6 +222,7 @@ class Settings:
             async_intake_enabled=_env_bool("ASYNC_INTAKE_ENABLED", True),
             worker_concurrency=max(1, int(os.getenv("WORKER_CONCURRENCY", "2"))),
             worker_poll_interval_ms=max(20, int(os.getenv("WORKER_POLL_INTERVAL_MS", "250"))),
+            worker_idle_poll_seconds=worker_idle_poll,
             job_lease_seconds=max(1.0, float(os.getenv("JOB_LEASE_SECONDS", "30"))),
             max_retry_attempts=max(1, int(os.getenv("MAX_RETRY_ATTEMPTS", "3"))),
             backoff_base_seconds=max(0.0, float(os.getenv("BACKOFF_BASE_SECONDS", "1.0"))),

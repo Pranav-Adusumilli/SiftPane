@@ -49,6 +49,7 @@ class TriageWorker:
         triager: Triager,
         concurrency: int = 2,
         poll_interval_ms: int = 250,
+        idle_poll_seconds: float = 0.0,
         lease_seconds: float = 30.0,
         backoff_base_seconds: float = 1.0,
         jitter_fn: Callable[[float], float] | None = None,
@@ -62,6 +63,7 @@ class TriageWorker:
         self.triager = triager
         self.concurrency = max(1, concurrency)
         self.poll_interval_ms = max(20, poll_interval_ms)
+        self.idle_poll_seconds = max(0.0, float(idle_poll_seconds))
         self.lease_seconds = max(1.0, lease_seconds)
         self.backoff_base_seconds = max(0.0, backoff_base_seconds)
         self._jitter_fn = jitter_fn or _default_jitter
@@ -71,8 +73,31 @@ class TriageWorker:
         self.gmail_poller = gmail_poller
         self.gmail_auto_sync_interval_seconds = max(0, int(gmail_auto_sync_interval_seconds))
         self._stop_event: asyncio.Event | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: list[asyncio.Task[None]] = []
         self._running = False
+
+    def notify_new_work(self) -> None:
+        """Wake sleeping worker tasks immediately when work is queued or requeued."""
+        loop = self._loop
+        wake = self._wake_event
+        if loop is None or wake is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            pass
+
+    def _schedule_retry_wake(self, delay_seconds: float) -> None:
+        loop = self._loop
+        wake = self._wake_event
+        if loop is None or wake is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(loop.call_later, max(0.05, delay_seconds + 0.05), wake.set)
+        except RuntimeError:
+            pass
 
     def _emit(self, event_type: str, event: EventResponse | None) -> None:
         if self.broadcaster is not None and event is not None:
@@ -179,6 +204,7 @@ class TriageWorker:
                     provider=active_triager.provider_name,
                 )
                 self._emit("event_queued", updated)
+                self._schedule_retry_wake(total_delay)
                 return updated
 
             if not is_retryable:
@@ -230,12 +256,41 @@ class TriageWorker:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Background Gmail auto-sync failed: %s", exc)
 
+    async def _wait_for_stop_or_wake(self, timeout_seconds: float) -> None:
+        assert self._stop_event is not None
+        if self._wake_event is None:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=timeout_seconds)
+            except asyncio.TimeoutError:
+                pass
+            return
+
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        wake_task = asyncio.create_task(self._wake_event.wait())
+        try:
+            _, pending = await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except asyncio.CancelledError:
+            stop_task.cancel()
+            wake_task.cancel()
+            raise
+
     async def _worker_loop(self, worker_idx: int) -> None:
         worker_id = f"worker-{worker_idx}"
         poll_seconds = self.poll_interval_ms / 1000.0
+        idle_wait = self.idle_poll_seconds if self.idle_poll_seconds > 0.0 else poll_seconds
         assert self._stop_event is not None
 
         while not self._stop_event.is_set():
+            if self._wake_event is not None:
+                self._wake_event.clear()
             try:
                 processed = await asyncio.to_thread(self.process_one_job, worker_id)
             except Exception as exc:  # noqa: BLE001
@@ -247,16 +302,18 @@ class TriageWorker:
                 await asyncio.sleep(0)
                 continue
 
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=poll_seconds)
-            except asyncio.TimeoutError:
+            if self._wake_event is not None and self._wake_event.is_set():
                 continue
+
+            await self._wait_for_stop_or_wake(idle_wait)
 
     async def start(self) -> None:
         """Start background worker tasks."""
         if self._running:
             return
+        self._loop = asyncio.get_running_loop()
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._running = True
         self._tasks = [
             asyncio.create_task(self._worker_loop(i + 1), name=f"siftpane-worker-{i + 1}")
@@ -287,4 +344,5 @@ class TriageWorker:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
+        self._loop = None
         logger.info("Stopped TriageWorker pool cleanly")

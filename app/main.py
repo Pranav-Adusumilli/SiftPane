@@ -404,8 +404,6 @@ def create_app(
             kb_dir=resolved_settings.knowledge_base_dir,
             repo=resolved_repo,
         )
-    if resolved_kb is not None:
-        resolved_kb.ensure_indexed()
 
     resolved_enricher = context_enricher or ContextEnricher(
         repo=resolved_repo,
@@ -491,6 +489,7 @@ def create_app(
         triager=resolved_triager,
         concurrency=resolved_settings.worker_concurrency,
         poll_interval_ms=resolved_settings.worker_poll_interval_ms,
+        idle_poll_seconds=resolved_settings.worker_idle_poll_seconds,
         lease_seconds=resolved_settings.job_lease_seconds,
         backoff_base_seconds=resolved_settings.backoff_base_seconds,
         context_enricher=resolved_enricher,
@@ -499,6 +498,7 @@ def create_app(
         gmail_poller=resolved_gmail_poller,
         gmail_auto_sync_interval_seconds=resolved_settings.gmail_auto_sync_interval_seconds,
     )
+    pipeline.on_work_queued = resolved_worker.notify_new_work
 
     ui_cache: dict[str, object] = {"mtime_ns": None, "html": None}
     landing_cache: dict[str, object] = {"mtime_ns": None, "html": None}
@@ -690,12 +690,22 @@ def create_app(
 </html>"""
         return HTMLResponse(content=demo_html)
 
+    @fastapi_app.get("/livez")
+    def livez(request: Request) -> dict[str, str]:
+        """Shallow liveness probe without database queries (keeps Render warm without waking Neon)."""
+        return {"status": "ok", "app": request.app.state.settings.app_name}
+
     @fastapi_app.get("/health")
     def health(request: Request) -> dict[str, object]:
-        db_health = request.app.state.repo.health_check()
         cur: Settings = request.app.state.settings
+        overall_status = "ok"
+        try:
+            db_health = request.app.state.repo.health_check()
+        except Exception as exc:  # noqa: BLE001
+            overall_status = "degraded"
+            db_health = {"status": "error", "detail": type(exc).__name__}
         return {
-            "status": "ok",
+            "status": overall_status,
             "app": cur.app_name,
             "provider": request.app.state.triager.provider_name,
             "worker": request.app.state.worker.status_snapshot().model_dump(),

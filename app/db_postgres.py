@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from datetime import timedelta
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -108,11 +109,11 @@ class PostgresEventRepository(EventRepository):
             open=True,
             check=ConnectionPool.check_connection,
             max_idle=300.0,
-            timeout=15.0,
+            timeout=25.0,
             kwargs={
                 "row_factory": dict_row,
                 "prepare_threshold": None,
-                "connect_timeout": 10,
+                "connect_timeout": 25,
             },
         )
         self.init_schema()
@@ -121,7 +122,44 @@ class PostgresEventRepository(EventRepository):
     def fts_enabled(self) -> bool:
         return True
 
+    def _schema_already_ready(self) -> bool:
+        """Fast 1-query schema check so container restarts skip 25+ sequential DDL statements."""
+        try:
+            with self._pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT
+                            to_regclass('public.workspaces') IS NOT NULL AS has_ws,
+                            to_regclass('public.events') IS NOT NULL AS has_events,
+                            to_regclass('public.event_audit_log') IS NOT NULL AS has_audit,
+                            to_regclass('public.kb_chunks') IS NOT NULL AS has_kb_chunks,
+                            to_regclass('public.kb_docs') IS NOT NULL AS has_kb_docs,
+                            to_regclass('public.feedback_examples') IS NOT NULL AS has_feedback,
+                            to_regclass('public.action_executions') IS NOT NULL AS has_execs,
+                            EXISTS (
+                                SELECT 1
+                                FROM information_schema.columns
+                                WHERE table_schema = 'public'
+                                  AND table_name = 'workspaces'
+                                  AND column_name = 'kb_db_managed'
+                            ) AS has_kb_flag
+                        """
+                    )
+                    row = cur.fetchone()
+                    if not row or not all(bool(v) for v in row.values()):
+                        return False
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = 'default') AS has_def"
+                    )
+                    def_row = cur.fetchone()
+                    return bool(def_row and def_row.get("has_def"))
+        except psycopg.Error:
+            return False
+
     def init_schema(self) -> None:
+        if self._schema_already_ready():
+            return
         now = utc_now_iso()
         ddl = """
         CREATE TABLE IF NOT EXISTS workspaces (
@@ -291,28 +329,38 @@ class PostgresEventRepository(EventRepository):
         CREATE INDEX IF NOT EXISTS idx_action_exec_ws_event
             ON action_executions(workspace_id, event_id, created_at ASC);
         """
-        with psycopg.connect(
-            self._migration_dsn,
-            row_factory=dict_row,
-            prepare_threshold=None,
-            connect_timeout=10,
-        ) as conn:
-            with conn.cursor() as cur:
-                for stmt in ddl.strip().split(";"):
-                    s = stmt.strip()
-                    if s:
-                        cur.execute(s)
-                cur.execute(
-                    """
-                    INSERT INTO workspaces (
-                        workspace_id, name, api_key_hash, encrypted_llm_config, created_at
-                    )
-                    VALUES ('default', 'Default Workspace', '', NULL, %s)
-                    ON CONFLICT (workspace_id) DO NOTHING
-                    """,
-                    (now,),
-                )
-            conn.commit()
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                with psycopg.connect(
+                    self._migration_dsn,
+                    row_factory=dict_row,
+                    prepare_threshold=None,
+                    connect_timeout=25,
+                ) as conn:
+                    with conn.cursor() as cur:
+                        for stmt in ddl.strip().split(";"):
+                            s = stmt.strip()
+                            if s:
+                                cur.execute(s)
+                        cur.execute(
+                            """
+                            INSERT INTO workspaces (
+                                workspace_id, name, api_key_hash, encrypted_llm_config, created_at
+                            )
+                            VALUES ('default', 'Default Workspace', '', NULL, %s)
+                            ON CONFLICT (workspace_id) DO NOTHING
+                            """,
+                            (now,),
+                        )
+                    conn.commit()
+                return
+            except psycopg.OperationalError as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     def health_check(self) -> dict[str, str]:
         with self._pool.connection() as conn:

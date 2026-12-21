@@ -83,7 +83,7 @@ SiftPane turns noisy incoming customer emails, embedded contact-form submissions
 
 ### 1. Automated Suite & Local Evaluation (`evals/golden_dataset.json`)
 
-- **Test Suite (`pytest -v`):** **67 passed, 0 failed** across all 11 test modules in `tests/` (covering idempotency, worker lease recovery, DLQ, SQLite FTS5 RAG, closed-loop feedback, multi-tenant isolation, Fernet encryption, rate limiting, SSRF, CSP/DOM contracts, Gmail IMAP mocking, and stateless DB-backed KB persistence).
+- **Test Suite (`pytest -v`):** **68 passed, 0 failed** across all 11 test modules in `tests/` (covering idempotency, worker lease recovery, DLQ, SQLite FTS5 RAG, closed-loop feedback, multi-tenant isolation, Fernet encryption, rate limiting, SSRF, CSP/DOM contracts, Gmail IMAP mocking, stateless DB-backed KB persistence, and `/livez` + worker wakeups).
 - **Golden Dataset Benchmark (`python cli.py eval --provider fallback --format table`):**
 
 | Metric | `deterministic_fallback` | `openai_compatible:qwen3:4b` (Local RTX 3060 Reference) |
@@ -165,11 +165,12 @@ SiftPane ships with [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), an
    python -c "import secrets; from cryptography.fernet import Fernet; print('ENCRYPTION_KEY=' + Fernet.generate_key().decode()); print('ADMIN_API_KEY=' + secrets.token_urlsafe(32))"
    ```
 3. **Deploy Blueprint via `render.yaml`:**
-   - In Render, choose **New + -> Blueprint** and connect your GitHub repo (`type: web`, `runtime: docker`, `plan: free`, `region: singapore`, `healthCheckPath: /health`).
+   - In Render, choose **New + -> Blueprint** and connect your GitHub repo (`type: web`, `runtime: docker`, `plan: free`, `region: singapore`, `healthCheckPath: /livez`, `WORKER_IDLE_POLL_SECONDS=360`).
    - Supply `DATABASE_URL`, `ADMIN_API_KEY`, `ENCRYPTION_KEY`, and optionally `RESEND_API_KEY` *(Resend's HTTPS API works on cloud free tiers where outbound SMTP ports like `587` may be blocked)*.
    - Keep `PUBLIC_SANDBOX_READONLY=true`, `PUBLIC_WORKSPACE_SIGNUP=true`, and `SANDBOX_AUTOSEED=true` so first-boot seeds 4 demo inquiries into `'default'` and lets visitors create isolated `ws_*` workspaces safely.
-4. **Preserve Free-Tier Quotas:**
-   - Do **not** configure 24/7 external keep-alive pingers against Render Free or Neon Free—let services idle naturally so monthly free instance hours and Neon compute allowances last all month.
+4. **Preserve Free-Tier Quotas (or Optional `$0` Keep-Alive):**
+   - If you let Render Free sleep naturally after 15 minutes idle, the UI pre-warms `/health` from `/` and automatically retries cold `502`/`503` responses.
+   - If you want zero 15-minute cold starts on Render Free without burning Neon's `100 CU-hours/month` allowance, point a free monitor (e.g., cron-job.org every `10–14` min) at **`GET /livez`** *(not `/health`)*. `/livez` performs zero DB queries, and `TriageWorker` wakes immediately (`0 ms`) via an in-process signal on new intake while backing off to `360s` when idle—letting Neon suspend after 5 minutes even while Render stays warm (keeping under Render's `750h/mo` limit when running 1 free service).
 
 ### Key Environment Variables
 
@@ -184,7 +185,7 @@ SiftPane ships with [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), an
 | `ADMIN_API_KEY` / `WEBHOOK_SECRET` | `""` (`ADMIN_API_KEY` prompted on Render) | Protects host admin/sandbox mutations and optional intake HMAC verification |
 | `ENCRYPTION_KEY` | `""` (`sync: false` on Render) | 32-byte URL-safe base64 Fernet key for encrypting BYOK LLM keys |
 | `ASYNC_INTAKE_ENABLED` | `true` (`"true"` in `render.yaml`) | Queue incoming inquiries via `202 Accepted` for `TriageWorker` (`?sync=true` overrides) |
-| `WORKER_CONCURRENCY` / `WORKER_POLL_INTERVAL_MS` | `2` / `250` | Async outbox worker concurrency and polling interval |
+| `WORKER_CONCURRENCY` / `WORKER_POLL_INTERVAL_MS` / `WORKER_IDLE_POLL_SECONDS` | `2` (`1` on Render) / `250` / `0` (`360` on Postgres) | Worker concurrency, active poll interval, and idle DB backoff (instant `0 ms` wake on local intake) |
 | `JOB_LEASE_SECONDS` / `MAX_RETRY_ATTEMPTS` / `BACKOFF_BASE_SECONDS` | `30.0` / `3` / `1.0` | Worker lease timeout, max retries before `dead_letter`, and jittered backoff |
 | `LLM_PROVIDER` / `LLM_MODEL` / `LLM_BASE_URL` | `auto` (`fallback` in `render.yaml`) / `gpt-4o-mini` | Active LLM mode (`fallback`, `openai_compatible`, `anthropic`, `gemini`) |
 | `LLM_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | `""` | Provider API keys for triage and `/metrics` USD telemetry |
@@ -227,7 +228,7 @@ SiftPane ships with [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), an
 ├── knowledge_base/        # Starter Markdown docs seeded into 'default' kb_docs
 ├── scripts/
 │   └── prod_audit.py      # Non-destructive Sprint 5 live deployment audit script
-├── tests/                 # 11 pytest modules (67 tests)
+├── tests/                 # 11 pytest modules (68 tests)
 ├── .github/workflows/ci.yml
 ├── cli.py
 ├── Dockerfile
@@ -241,7 +242,7 @@ SiftPane ships with [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), an
 | Group | Endpoints |
 | :--- | :--- |
 | **UI & Static Assets** | `GET /` (landing page), `GET /app` (inbox UI), `GET /ui/app.js`, `GET /ui/styles.css`, `GET /ui/landing.js`, `GET /ui/favicon.svg`, `GET /widget.js`, `GET /widget/demo` |
-| **Health & Metrics** | `GET /health`, `GET /metrics` |
+| **Health & Metrics** | `GET /livez` (DB-free liveness), `GET /health` (DB + worker check), `GET /metrics` |
 | **Ingestion & Connectors** | `POST /webhooks/intake` (`OPTIONS` CORS), `POST /w/{workspace_id}/intake` (`OPTIONS` CORS), `POST /webhooks/github`, `POST /webhooks/email`, `POST /connectors/gmail/sync` |
 | **Workspaces & Settings** | `POST /workspaces`, `GET /settings/runtime`, `PUT /settings/runtime`, `POST /settings/runtime/test` |
 | **Inbox, SSE & HITL Actions** | `GET /events`, `GET /events/stream`, `GET /events/{event_id}`, `POST /events/{event_id}/approve`, `POST /events/{event_id}/reject`, `POST /events/{event_id}/replay`, `POST /retry-failed` |

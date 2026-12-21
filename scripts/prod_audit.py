@@ -114,7 +114,7 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
             _record(results, "1. Availability", "GET /health (cold start)", False, "ERR", _ms(t0), str(exc))
             return results, meta
 
-        # Warm /health latency
+        # Warm /health and shallow /livez latency
         t0 = time.perf_counter()
         warm_res = client.get("/health", timeout=20.0)
         warm_ms = _ms(t0)
@@ -126,6 +126,20 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
             str(warm_res.status_code),
             warm_ms,
             f"cold={cold_ms}ms, warm={warm_ms}ms",
+        )
+
+        t0 = time.perf_counter()
+        livez_res = client.get("/livez", timeout=20.0)
+        livez_ms = _ms(t0)
+        livez_ok = livez_res.status_code == 200 and livez_res.json().get("status") == "ok"
+        _record(
+            results,
+            "1. Availability",
+            "GET /livez (shallow)",
+            livez_ok,
+            str(livez_res.status_code),
+            livez_ms,
+            "no DB query",
         )
 
         # Asset checks

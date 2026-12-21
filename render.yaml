@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free
     region: singapore
-    healthCheckPath: /health
+    healthCheckPath: /livez
     autoDeploy: true
     envVars:
       - key: APP_NAME
@@ -13,6 +13,10 @@ services:
         value: production
       - key: ASYNC_INTAKE_ENABLED
         value: "true"
+      - key: WORKER_CONCURRENCY
+        value: "1"
+      - key: WORKER_IDLE_POLL_SECONDS
+        value: "360"
       - key: SANDBOX_AUTOSEED
         value: "true"
       - key: PUBLIC_SANDBOX_READONLY

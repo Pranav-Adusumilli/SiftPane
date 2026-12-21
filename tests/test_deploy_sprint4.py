@@ -204,6 +204,7 @@ def test_docker_and_render_blueprint_contract() -> None:
     assert "uvicorn app.main:app" in dockerfile
     assert "--proxy-headers" in dockerfile
     assert "--forwarded-allow-ips" in dockerfile
+    assert "--timeout-keep-alive 75" in dockerfile
 
     dockerignore = dockerignore_path.read_text(encoding="utf-8")
     for pattern in (".env", "*.db", "tests/", ".git/", "__pycache__/"):
@@ -215,7 +216,9 @@ def test_docker_and_render_blueprint_contract() -> None:
         "runtime: docker",
         "plan: free",
         "region: singapore",
-        "healthCheckPath: /health",
+        "healthCheckPath: /livez",
+        "WORKER_CONCURRENCY",
+        "WORKER_IDLE_POLL_SECONDS",
         "SANDBOX_AUTOSEED",
         "PUBLIC_SANDBOX_READONLY",
         "PUBLIC_WORKSPACE_SIGNUP",
@@ -503,5 +506,81 @@ def test_stateless_db_backed_kb_docs_survive_disk_wipe_and_stay_isolated(tmp_pat
         docs_res = c_upg.get("/knowledge-base/docs")
         assert docs_res.status_code == 200
         assert docs_res.json()["total"] == 3
+
+
+def test_livez_health_resilience_and_worker_event_wakeup(tmp_path: Path, monkeypatch) -> None:
+    import time
+
+    # 1. Worker with long 60s idle poll still wakes immediately on intake via notify_new_work()
+    app = create_app(
+        settings=_sprint4_settings(
+            tmp_path,
+            database_path=str(tmp_path / "wakeup.db"),
+            async_intake_enabled=True,
+            worker_concurrency=1,
+            worker_poll_interval_ms=250,
+            worker_idle_poll_seconds=60.0,
+        ),
+        start_worker=True,
+    )
+    with TestClient(app) as client:
+        assert client.get("/livez").json() == {"status": "ok", "app": "SiftPane"}
+
+        queued = client.post(
+            "/webhooks/intake",
+            json={
+                "source": "embed_widget",
+                "external_id": "wake_fast_1",
+                "sender_name": "Sam",
+                "sender_email": "sam@fastcorp.io",
+                "subject": "Urgent API integration ($20k, 4 weeks)",
+                "body": "Looking to launch custom API onboarding in 4 weeks with $20,000 budget.",
+            },
+        )
+        assert queued.status_code == 202
+        ev_id = queued.json()["event_id"]
+
+        deadline = time.monotonic() + 3.0
+        final_status = "queued"
+        while time.monotonic() < deadline:
+            res = client.get(f"/events/{ev_id}")
+            final_status = res.json()["event"]["status"]
+            if final_status == "needs_approval":
+                break
+            time.sleep(0.05)
+        assert final_status == "needs_approval"
+
+        # 2. Simulate transient DB exception: /livez stays 200 ok, /health degrades cleanly (no 500)
+        def _boom() -> dict[str, str]:
+            raise RuntimeError("secret-dsn-should-not-leak")
+
+        monkeypatch.setattr(app.state.repo, "health_check", _boom)
+        livez_res = client.get("/livez")
+        assert livez_res.status_code == 200
+        assert livez_res.json()["status"] == "ok"
+
+        health_res = client.get("/health")
+        assert health_res.status_code == 200
+        h_data = health_res.json()
+        assert h_data["status"] == "degraded"
+        assert h_data["database"] == {"status": "error", "detail": "RuntimeError"}
+        assert "secret-dsn-should-not-leak" not in health_res.text
+
+    # 3. Verify Postgres init_schema() skips DDL completely when _schema_already_ready() returns True
+    pg_stub = db_postgres.PostgresEventRepository.__new__(db_postgres.PostgresEventRepository)
+    pg_stub._dsn = "postgresql://stub/db?sslmode=require"
+    pg_stub._migration_dsn = pg_stub._dsn
+    monkeypatch.setattr(pg_stub, "_schema_already_ready", lambda: True)
+    called_connect = False
+
+    def _forbid_connect(*_args, **_kwargs):
+        nonlocal called_connect
+        called_connect = True
+        raise AssertionError("psycopg.connect should not run when schema is ready")
+
+    monkeypatch.setattr(db_postgres.psycopg, "connect", _forbid_connect)
+    pg_stub.init_schema()
+    assert called_connect is False
+
 
 

@@ -48,6 +48,7 @@ class TriagePipeline:
         action_dispatcher: ActionDispatcher | None = None,
         broadcaster: EventBroadcaster | None = None,
         triager_resolver: Callable[[str, Triager], tuple[Triager, bool]] | None = None,
+        on_work_queued: Callable[[], None] | None = None,
     ) -> None:
         self.repo = repo
         self.triager = triager
@@ -57,6 +58,7 @@ class TriagePipeline:
         self.action_dispatcher = action_dispatcher or ActionDispatcher(repo)
         self.broadcaster = broadcaster
         self.triager_resolver = triager_resolver
+        self.on_work_queued = on_work_queued
 
     def _emit(self, event_type: str, event: EventResponse) -> None:
         if self.broadcaster is not None:
@@ -180,6 +182,8 @@ class TriagePipeline:
 
         if async_mode:
             self._emit("event_queued", event)
+            if self.on_work_queued is not None:
+                self.on_work_queued()
             return IntakeResponse(
                 event_id=event.event_id,
                 outcome="queued",
@@ -417,6 +421,8 @@ class TriagePipeline:
             workspace_id=workspace_id,
         )
         self._emit("event_queued", updated)
+        if self.on_work_queued is not None:
+            self.on_work_queued()
         return DLQRequeueResponse(
             event_id=updated.event_id,
             status=updated.status,
@@ -444,6 +450,8 @@ class TriagePipeline:
                     status="queued",
                     workspace_id=workspace_id,
                 )
+        if event_ids and self.on_work_queued is not None:
+            self.on_work_queued()
         return DLQRequeueAllResponse(requeued_count=len(event_ids), event_ids=event_ids)
 
     def list_feedback_examples(
