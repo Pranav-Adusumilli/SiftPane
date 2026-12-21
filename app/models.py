@@ -25,6 +25,9 @@ EventStatus = Literal[
 ]
 NotificationStatus = Literal["not_sent", "dispatched", "skipped", "failed"]
 ActionExecutionStatus = Literal["executed", "dry_run", "failed"]
+ConnectorType = Literal["github", "gmail", "forms"]
+
+ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = ("github", "gmail", "forms")
 
 ALL_INTENTS: tuple[IntentType, ...] = (
     "client_project",
@@ -421,10 +424,11 @@ class EventDetailResponse(BaseModel):
 class AdapterIgnoredResponse(BaseModel):
     """Response returned when an inbound connector ignores an irrelevant webhook action."""
 
+    ignored: bool = True
     outcome: Literal["ignored"] = "ignored"
     status: Literal["ignored"] = "ignored"
-    source: str
-    event_type: str
+    source: str = "github_issue"
+    event_type: str = "unknown"
     reason: str
 
 
@@ -534,6 +538,7 @@ class MetricsResponse(BaseModel):
     approval_queue_count: int
     queue_depth: int
     processing_count: int
+    queued_or_processing: int = 0
     dlq_count: int
     total_tokens: int
     total_cost_usd: float
@@ -554,6 +559,17 @@ class GmailSyncSummary(BaseModel):
     queued_or_triaged: int
     duplicate_skipped: int
     failed: int
+
+
+class GmailTestResponse(BaseModel):
+    """Result returned by GmailImapPoller.test_connection() and POST /connectors/gmail/test."""
+
+    ok: bool
+    host: str
+    folder: str
+    unread_count: int = 0
+    total_count: int = 0
+    message: str
 
 
 class KBDocSummary(BaseModel):
@@ -734,3 +750,123 @@ class WorkspaceRecord(BaseModel):
     api_key_hash: str
     encrypted_llm_config: str | None = None
     created_at: str
+
+
+class WorkspaceConnectorRecord(BaseModel):
+    """Persisted per-workspace connector configuration and sync state."""
+
+    workspace_id: str
+    connector_type: ConnectorType
+    enabled: bool = False
+    config_json: str = "{}"
+    encrypted_secrets: str = ""
+    last_sync_at: str | None = None
+    last_status: str = "unconfigured"
+    last_error: str = ""
+    updated_at: str
+
+
+class GitHubConnectorUpdateRequest(BaseModel):
+    """Update workspace GitHub webhook connector settings cleanly."""
+
+    enabled: bool = True
+    repo_filter: str = Field(default="", max_length=200)
+    webhook_secret: str | None = Field(default=None, max_length=500)
+    clear_webhook_secret: bool = False
+
+    @field_validator("repo_filter")
+    @classmethod
+    def _clean_repo_filter(cls, value: str) -> str:
+        if any(c in value for c in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in repo_filter")
+        return value.strip()
+
+    @field_validator("webhook_secret")
+    @classmethod
+    def _check_secret_ctl(cls, value: str | None) -> str | None:
+        if value is not None and any(c in value for c in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in webhook_secret")
+        return value
+
+
+class GmailConnectorUpdateRequest(BaseModel):
+    """Update workspace Gmail IMAP connector settings cleanly."""
+
+    enabled: bool = True
+    user: str = Field(default="", max_length=254)
+    app_password: str | None = Field(default=None, max_length=500)
+    clear_app_password: bool = False
+    imap_host: str = Field(default="imap.gmail.com", max_length=255)
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    folder: str = Field(default="INBOX", min_length=1, max_length=120)
+    unread_only: bool = True
+    default_limit: int = Field(default=10, ge=1, le=50)
+
+    @field_validator("user", "imap_host")
+    @classmethod
+    def _clean_host_or_user(cls, value: str) -> str:
+        if any(c in value for c in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in Gmail connector field")
+        return value.strip()
+
+    @field_validator("folder")
+    @classmethod
+    def _clean_folder(cls, value: str) -> str:
+        if any(c in value for c in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in folder")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("IMAP folder must not be blank")
+        return cleaned
+
+    @field_validator("app_password")
+    @classmethod
+    def _check_pw_ctl(cls, value: str | None) -> str | None:
+        if value is not None and any(c in value for c in ("\x00", "\r", "\n")):
+            raise ValueError("Invalid control characters in app_password")
+        return value
+
+
+class ConnectorStatusItem(BaseModel):
+    """Safe workspace-scoped connector configuration & sync status (never exposes secrets)."""
+
+    connector_type: ConnectorType
+    enabled: bool
+    configured: bool
+    webhook_url: str | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+    has_webhook_secret: bool = False
+    webhook_secret_masked: str = ""
+    has_app_password: bool = False
+    app_password_masked: str = ""
+    last_sync_at: str | None = None
+    last_status: str = "unconfigured"
+    last_error: str = ""
+    updated_at: str | None = None
+
+
+class ConnectorsListResponse(BaseModel):
+    """Response for GET /connectors."""
+
+    workspace_id: str
+    sandbox_readonly: bool = False
+    actions_dry_run: bool = False
+    outbound_email_live: bool = False
+    items: list[ConnectorStatusItem]
+
+
+class GitHubTestResponse(BaseModel):
+    """Response for POST /connectors/github/test."""
+
+    ok: bool
+    signature_verified: bool
+    event_id: str
+    status: str
+    repo: str
+
+
+class ConnectorDeleteResponse(BaseModel):
+    """Response for DELETE /connectors/{connector_type}."""
+
+    deleted: bool
+    connector_type: Literal["github", "gmail"]

@@ -28,6 +28,7 @@ from app.models import (
     ActionExecutionRecord,
     ActionExecutionStatus,
     AuditEntry,
+    ConnectorType,
     ContextUsedSummary,
     EventResponse,
     EventStatus,
@@ -44,6 +45,7 @@ from app.models import (
     TokenUsage,
     TriageDecision,
     WorkerStatusInfo,
+    WorkspaceConnectorRecord,
     WorkspaceRecord,
     compute_event_id,
     to_utc_iso,
@@ -131,6 +133,7 @@ class PostgresEventRepository(EventRepository):
                         """
                         SELECT
                             to_regclass('public.workspaces') IS NOT NULL AS has_ws,
+                            to_regclass('public.workspace_connectors') IS NOT NULL AS has_ws_connectors,
                             to_regclass('public.events') IS NOT NULL AS has_events,
                             to_regclass('public.event_audit_log') IS NOT NULL AS has_audit,
                             to_regclass('public.kb_chunks') IS NOT NULL AS has_kb_chunks,
@@ -172,6 +175,21 @@ class PostgresEventRepository(EventRepository):
         CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_api_key_hash
             ON workspaces(api_key_hash)
             WHERE api_key_hash <> '';
+
+        CREATE TABLE IF NOT EXISTS workspace_connectors (
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+            connector_type TEXT NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            config_json TEXT NOT NULL DEFAULT '{}',
+            encrypted_secrets TEXT NOT NULL DEFAULT '',
+            last_sync_at TEXT,
+            last_status TEXT NOT NULL DEFAULT 'unconfigured',
+            last_error TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, connector_type)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workspace_connectors_type_enabled
+            ON workspace_connectors(connector_type, enabled);
 
         CREATE TABLE IF NOT EXISTS events (
             seq BIGSERIAL,
@@ -567,6 +585,165 @@ class PostgresEventRepository(EventRepository):
                         (encrypted_llm_config, workspace_id),
                     )
 
+    @staticmethod
+    def _row_to_workspace_connector(row: dict[str, Any]) -> WorkspaceConnectorRecord:
+        raw_type = str(row["connector_type"])
+        connector_type: ConnectorType = (
+            raw_type if raw_type in {"github", "gmail", "forms"} else "forms"  # type: ignore[assignment]
+        )
+        return WorkspaceConnectorRecord(
+            workspace_id=str(row["workspace_id"]),
+            connector_type=connector_type,
+            enabled=bool(row["enabled"]),
+            config_json=str(row["config_json"] or "{}"),
+            encrypted_secrets=str(row["encrypted_secrets"] or ""),
+            last_sync_at=row["last_sync_at"],
+            last_status=str(row["last_status"] or "unconfigured"),
+            last_error=str(row["last_error"] or ""),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def get_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+    ) -> WorkspaceConnectorRecord | None:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM workspace_connectors
+                    WHERE workspace_id = %s AND connector_type = %s
+                    """,
+                    (workspace_id, connector_type),
+                )
+                row = cur.fetchone()
+                return self._row_to_workspace_connector(row) if row else None
+
+    def list_workspace_connectors(
+        self,
+        workspace_id: str,
+    ) -> list[WorkspaceConnectorRecord]:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM workspace_connectors
+                    WHERE workspace_id = %s
+                    ORDER BY connector_type ASC
+                    """,
+                    (workspace_id,),
+                )
+                rows = cur.fetchall()
+                return [self._row_to_workspace_connector(r) for r in rows]
+
+    def upsert_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+        enabled: bool,
+        config_json: str,
+        encrypted_secrets: str,
+        last_status: str | None = None,
+        last_error: str | None = None,
+    ) -> WorkspaceConnectorRecord:
+        now = utc_now_iso()
+        insert_status = last_status if last_status is not None else "unconfigured"
+        insert_error = last_error if last_error is not None else ""
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO workspace_connectors (
+                            workspace_id, connector_type, enabled, config_json,
+                            encrypted_secrets, last_sync_at, last_status, last_error, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, NULL, %s, %s, %s)
+                        ON CONFLICT (workspace_id, connector_type) DO UPDATE SET
+                            enabled = EXCLUDED.enabled,
+                            config_json = EXCLUDED.config_json,
+                            encrypted_secrets = EXCLUDED.encrypted_secrets,
+                            last_status = COALESCE(%s::text, workspace_connectors.last_status),
+                            last_error = COALESCE(%s::text, workspace_connectors.last_error),
+                            updated_at = EXCLUDED.updated_at
+                        RETURNING *
+                        """,
+                        (
+                            workspace_id,
+                            connector_type,
+                            bool(enabled),
+                            config_json,
+                            encrypted_secrets,
+                            insert_status,
+                            insert_error,
+                            now,
+                            last_status,
+                            last_error,
+                        ),
+                    )
+                    row = cur.fetchone()
+                    assert row is not None
+                    return self._row_to_workspace_connector(row)
+
+    def update_connector_sync_state(
+        self,
+        workspace_id: str,
+        connector_type: str,
+        last_status: str,
+        last_error: str = "",
+        last_sync_at: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE workspace_connectors
+                        SET last_status = %s,
+                            last_error = %s,
+                            last_sync_at = COALESCE(%s::text, last_sync_at),
+                            updated_at = %s
+                        WHERE workspace_id = %s AND connector_type = %s
+                        """,
+                        (last_status, last_error, last_sync_at, now, workspace_id, connector_type),
+                    )
+
+    def delete_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+    ) -> bool:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        DELETE FROM workspace_connectors
+                        WHERE workspace_id = %s AND connector_type = %s
+                        """,
+                        (workspace_id, connector_type),
+                    )
+                    return cur.rowcount > 0
+
+    def list_enabled_connectors(
+        self,
+        connector_type: str,
+    ) -> list[WorkspaceConnectorRecord]:
+        with self._pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM workspace_connectors
+                    WHERE connector_type = %s AND enabled = TRUE
+                    ORDER BY updated_at DESC, workspace_id ASC
+                    """,
+                    (connector_type,),
+                )
+                rows = cur.fetchall()
+                return [self._row_to_workspace_connector(r) for r in rows]
+
     def claim_or_get_event(
         self,
         intake: IntakeEventRequest,
@@ -837,13 +1014,17 @@ class PostgresEventRepository(EventRepository):
         limit: int = 50,
         offset: int = 0,
         workspace_id: str = "default",
+        include_processing: bool = False,
     ) -> tuple[list[EventResponse], int]:
         clauses: list[str] = ["workspace_id = %s"]
         params: list[Any] = [workspace_id]
 
         if status:
-            clauses.append("status = %s")
-            params.append(status)
+            if status == "queued" and include_processing:
+                clauses.append("status IN ('queued', 'processing')")
+            else:
+                clauses.append("status = %s")
+                params.append(status)
         if intent:
             clauses.append("intent = %s")
             params.append(intent)
@@ -1840,6 +2021,7 @@ class PostgresEventRepository(EventRepository):
             approval_queue_count=by_status.get("needs_approval", 0),
             queue_depth=by_status.get("queued", 0),
             processing_count=by_status.get("processing", 0),
+            queued_or_processing=by_status.get("queued", 0) + by_status.get("processing", 0),
             dlq_count=by_status.get("dead_letter", 0),
             total_tokens=total_tokens,
             total_cost_usd=total_cost_usd,

@@ -114,6 +114,10 @@
     workspaceApiKey: "",
     workspaceName: "Public Sandbox",
     pendingCreatedWs: null,
+    formsTab: "widget",
+    connectorsData: null,
+    sandboxReadonly: false,
+    pendingPollTimer: null,
   };
 
   function $(id) {
@@ -295,22 +299,88 @@
     refreshWidgetSnippet();
   }
 
+  function buildFormsSnippet(tab, origin, wsId) {
+    var activeWs = wsId || "default";
+    var endpoint = origin + "/w/" + encodeURIComponent(activeWs) + "/intake";
+    if (tab === "html") {
+      return [
+        '<form id="siftpane-contact-form">',
+        '  <input name="name" placeholder="Your name" required />',
+        '  <input name="email" type="email" placeholder="you@company.com" required />',
+        '  <input name="subject" placeholder="How can we help?" required />',
+        '  <textarea name="body" placeholder="Tell us about your project..." required></textarea>',
+        '  <button type="submit">Send Inquiry</button>',
+        "</form>",
+        "<script>",
+        'document.getElementById("siftpane-contact-form").addEventListener("submit", async function (e) {',
+        "  e.preventDefault();",
+        "  const fd = new FormData(e.target);",
+        '  await fetch("' + endpoint + '", {',
+        '    method: "POST",',
+        '    headers: { "Content-Type": "application/json" },',
+        "    body: JSON.stringify({",
+        '      source: "website_form",',
+        '      sender_name: fd.get("name"),',
+        '      sender_email: fd.get("email"),',
+        '      subject: fd.get("subject"),',
+        '      body: fd.get("body")',
+        "    })",
+        "  });",
+        "  e.target.reset();",
+        "});",
+        "</script>",
+      ].join("\n");
+    }
+    if (tab === "webhook") {
+      return [
+        "// Target POST Endpoint: " + endpoint,
+        "// Google Apps Script (On Form Submit trigger):",
+        "function onFormSubmit(e) {",
+        "  var nv = e.namedValues || {};",
+        "  var payload = {",
+        '    source: "google_forms",',
+        '    external_id: "gforms_" + Date.now(),',
+        '    sender_name: (nv["Name"] && nv["Name"][0]) || null,',
+        '    sender_email: (nv["Email"] && nv["Email"][0]) || null,',
+        '    subject: (nv["Subject"] && nv["Subject"][0]) || "Google Form Submission",',
+        '    body: (nv["Message"] && nv["Message"][0]) || JSON.stringify(nv)',
+        "  };",
+        '  UrlFetchApp.fetch("' + endpoint + '", {',
+        '    method: "post",',
+        '    contentType: "application/json",',
+        "    payload: JSON.stringify(payload)",
+        "  });",
+        "}",
+      ].join("\n");
+    }
+    return '<script src="' + origin + '/widget.js" data-endpoint="' + endpoint + '"></script>';
+  }
+
   function refreshWidgetSnippet() {
     var origin = window.location.origin;
-    var endpoint = state.workspaceId && state.workspaceId !== "default"
-      ? origin + "/w/" + encodeURIComponent(state.workspaceId) + "/intake"
-      : origin + "/webhooks/intake";
+    var activeWs = state.workspaceId || "default";
     if ($("widgetEmbedCode")) {
-      $("widgetEmbedCode").textContent =
-        '<script src="' + origin + '/widget.js" data-endpoint="' + endpoint + '"></script>';
+      $("widgetEmbedCode").textContent = buildFormsSnippet(state.formsTab, origin, activeWs);
     }
-    var demoFrame = document.querySelector(".widget-iframe");
+    document.querySelectorAll("#formsTabBar [data-forms-tab]").forEach(function (tabBtn) {
+      tabBtn.classList.toggle("active", tabBtn.getAttribute("data-forms-tab") === state.formsTab);
+    });
+    if ($("ghWebhookUrlInput")) {
+      var ghPath = activeWs !== "default"
+        ? "/w/" + encodeURIComponent(activeWs) + "/webhooks/github"
+        : "/webhooks/github";
+      $("ghWebhookUrlInput").value = origin + ghPath;
+    }
+    var demoFrame = document.querySelector(".widget-preview-frame");
     if (demoFrame) {
-      var demoSrc = state.workspaceId && state.workspaceId !== "default"
-        ? "/widget/demo?workspace_id=" + encodeURIComponent(state.workspaceId)
+      var demoSrc = activeWs !== "default"
+        ? "/widget/demo?workspace_id=" + encodeURIComponent(activeWs)
         : "/widget/demo";
       if (demoFrame.getAttribute("src") !== demoSrc) {
         demoFrame.setAttribute("src", demoSrc);
+      }
+      if ($("widgetPreviewPathLabel")) {
+        $("widgetPreviewPathLabel").textContent = demoSrc;
       }
     }
   }
@@ -360,10 +430,17 @@
   function reloadWorkspaceSession() {
     state.selectedEventId = null;
     state.selectedDetail = null;
+    if ($("ghSecretInput")) $("ghSecretInput").value = "";
+    if ($("ghClearSecretInput")) $("ghClearSecretInput").checked = false;
+    if ($("ghTestResultBanner")) $("ghTestResultBanner").hidden = true;
+    if ($("gmAppPasswordInput")) $("gmAppPasswordInput").value = "";
+    if ($("gmClearPasswordInput")) $("gmClearPasswordInput").checked = false;
+    if ($("gmTestResultBanner")) $("gmTestResultBanner").hidden = true;
     showEmptyDetail();
     updateWorkspaceUiChrome();
     connectSse();
     loadHealthStatus();
+    loadConnectors();
     loadMetrics();
     loadEvents();
     if (state.view === "kb") loadKbDocs();
@@ -424,6 +501,7 @@
     } else if (viewName === "widget") {
       refreshWidgetSnippet();
       loadHealthStatus();
+      loadConnectors();
     } else if (viewName === "analytics") {
       loadMetrics();
     } else if (viewName === "settings") {
@@ -443,6 +521,335 @@
     loadEvents();
   }
 
+  function connectorVisual(status) {
+    var st = String(status || "unconfigured").toLowerCase();
+    if (st === "connected") return { dot: "dot-green", label: "Connected", pillCls: "status-connected" };
+    if (st === "configured") return { dot: "dot-blue", label: "Configured", pillCls: "status-configured" };
+    if (st === "dry_run") return { dot: "dot-amber", label: "Dry Run", pillCls: "status-dry_run" };
+    if (st === "error") return { dot: "dot-red", label: "Error", pillCls: "status-error" };
+    if (st === "disabled") return { dot: "dot-gray", label: "Disabled", pillCls: "status-disabled" };
+    return { dot: "dot-gray", label: "Unconfigured", pillCls: "status-unconfigured" };
+  }
+
+  function formatSyncTimestamp(isoTs) {
+    if (!isoTs) return "Never";
+    return relativeTime(isoTs) + " (" + String(isoTs).slice(0, 19).replace("T", " ") + " UTC)";
+  }
+
+  function renderConnectors(data) {
+    if (!data) return;
+    state.connectorsData = data;
+    state.sandboxReadonly = Boolean(data.sandbox_readonly);
+    var map = {};
+    (data.items || []).forEach(function (it) {
+      map[it.connector_type] = it;
+    });
+
+    if (map.forms) {
+      var fv = connectorVisual(map.forms.last_status || "connected");
+      $("connDotForms").className = "dot " + fv.dot;
+      $("connTextForms").textContent = fv.label;
+    }
+
+    var gm = map.gmail || {};
+    var mv = connectorVisual(gm.last_status);
+    $("connDotGmail").className = "dot " + mv.dot;
+    $("connTextGmail").textContent = mv.label;
+
+    var gh = map.github || {};
+    var gv = connectorVisual(gh.last_status);
+    $("connDotGithub").className = "dot " + gv.dot;
+    $("connTextGithub").textContent = gv.label;
+
+    $("ghStatusPill").className = "conn-status-pill " + gv.pillCls;
+    $("ghCardDot").className = "dot " + gv.dot;
+    $("ghCardStatusText").textContent = gv.label;
+    $("ghLastSyncText").textContent = formatSyncTimestamp(gh.last_sync_at);
+
+    if (gh.last_error) {
+      $("ghErrorBanner").hidden = false;
+      $("ghErrorBanner").textContent = gh.last_error;
+    } else {
+      $("ghErrorBanner").hidden = true;
+      $("ghErrorBanner").textContent = "";
+    }
+
+    var origin = window.location.origin;
+    if (gh.webhook_url) {
+      $("ghWebhookUrlInput").value = origin + gh.webhook_url;
+    }
+    $("ghEnabledInput").checked = Boolean(gh.enabled);
+    $("ghRepoFilterInput").value = (gh.config && gh.config.repo_filter) || "";
+    $("ghSecretHint").textContent = gh.has_webhook_secret
+      ? "Saved (" + (gh.webhook_secret_masked || "configured") + ")"
+      : "Not configured";
+
+    // Gmail IMAP card hydration
+    var gmCfg = gm.config || {};
+    $("gmStatusPill").className = "conn-status-pill " + mv.pillCls;
+    $("gmCardDot").className = "dot " + mv.dot;
+    $("gmCardStatusText").textContent = mv.label;
+    $("gmLastSyncText").textContent = formatSyncTimestamp(gm.last_sync_at);
+    if (gm.last_error) {
+      $("gmErrorBanner").hidden = false;
+      $("gmErrorBanner").textContent = gm.last_error;
+    } else {
+      $("gmErrorBanner").hidden = true;
+      $("gmErrorBanner").textContent = "";
+    }
+    $("gmEnabledInput").checked = Boolean(gm.enabled);
+    $("gmUserInput").value = gmCfg.user || "";
+    $("gmImapHostInput").value = gmCfg.imap_host || "imap.gmail.com";
+    $("gmImapPortInput").value = String(gmCfg.imap_port || 993);
+    $("gmFolderInput").value = gmCfg.folder || "INBOX";
+    $("gmLimitInput").value = String(gmCfg.default_limit || 10);
+    $("gmUnreadOnlyInput").checked = gmCfg.unread_only !== undefined ? Boolean(gmCfg.unread_only) : true;
+    $("gmPasswordHint").textContent = gm.has_app_password
+      ? "Saved (" + (gm.app_password_masked || "configured") + ") — leaving blank keeps saved App Password"
+      : "Not configured — leaving blank keeps saved App Password";
+
+    var lockMutations = state.workspaceId === "default" && state.sandboxReadonly;
+    $("connectorsSandboxNote").hidden = !lockMutations;
+    [
+      "ghEnabledInput",
+      "ghSecretInput",
+      "ghGenerateSecretBtn",
+      "ghClearSecretInput",
+      "ghRepoFilterInput",
+      "ghSaveBtn",
+      "ghTestBtn",
+      "ghResetBtn",
+      "gmEnabledInput",
+      "gmUserInput",
+      "gmAppPasswordInput",
+      "gmClearPasswordInput",
+      "gmImapHostInput",
+      "gmImapPortInput",
+      "gmFolderInput",
+      "gmLimitInput",
+      "gmUnreadOnlyInput",
+      "gmSaveBtn",
+      "gmTestBtn",
+      "gmSyncBtn",
+      "gmResetBtn",
+    ].forEach(function (elId) {
+      $(elId).disabled = lockMutations;
+    });
+
+    if ($("connDotEmail") && $("connTextEmail")) {
+      var isLiveEmail = !data.actions_dry_run && Boolean(data.outbound_email_live);
+      $("connDotEmail").className = "dot " + (isLiveEmail ? "dot-green" : "dot-amber");
+      $("connTextEmail").textContent = isLiveEmail ? "Live SMTP/Resend" : "Dry Run (Safe Mode)";
+    }
+  }
+
+  function loadConnectors() {
+    return apiJson("/connectors")
+      .then(function (data) {
+        renderConnectors(data);
+        return data;
+      })
+      .catch(function () {
+        // non-blocking
+      });
+  }
+
+  function generateHexSecret(byteLen) {
+    var len = byteLen || 16;
+    var arr = new Uint8Array(len);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(arr);
+    } else {
+      for (var i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * 256);
+    }
+    var hex = "";
+    for (var j = 0; j < arr.length; j++) {
+      hex += ("0" + arr[j].toString(16)).slice(-2);
+    }
+    return hex;
+  }
+
+  function saveGithubConnector(evt) {
+    evt.preventDefault();
+    var payload = {
+      enabled: $("ghEnabledInput").checked,
+      repo_filter: $("ghRepoFilterInput").value.trim(),
+      clear_webhook_secret: $("ghClearSecretInput").checked,
+    };
+    var entered = $("ghSecretInput").value.trim();
+    if (entered) payload.webhook_secret = entered;
+
+    $("ghSaveBtn").disabled = true;
+    apiJson("/connectors/github", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(function (saved) {
+        $("ghSecretInput").value = "";
+        $("ghClearSecretInput").checked = false;
+        $("ghTestResultBanner").hidden = false;
+        $("ghTestResultBanner").className = "alert-banner ok mt-12 mb-0";
+        $("ghTestResultBanner").textContent = "Saved GitHub connector (" + (saved.last_status || "updated") + ").";
+        showToast("GitHub connector saved", "ok");
+        return loadConnectors();
+      })
+      .catch(function (err) {
+        $("ghTestResultBanner").hidden = false;
+        $("ghTestResultBanner").className = "alert-banner mt-12 mb-0";
+        $("ghTestResultBanner").textContent = err.message;
+        showToast(err.message, "err");
+      })
+      .finally(function () {
+        $("ghSaveBtn").disabled = state.workspaceId === "default" && state.sandboxReadonly;
+      });
+  }
+
+  function sendSignedGithubTest() {
+    var btn = $("ghTestBtn");
+    var origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Sending...";
+    var banner = $("ghTestResultBanner");
+    banner.hidden = false;
+    banner.className = "alert-banner warn mt-12 mb-0";
+    banner.textContent = "Signing & dispatching test GitHub issue...";
+
+    apiJson("/connectors/github/test", { method: "POST" })
+      .then(function (res) {
+        state.selectedEventId = res.event_id;
+        banner.className = "alert-banner ok mt-12 mb-0";
+        banner.textContent = "Signed test issue verified & triaged (" + res.repo + " -> " + res.status + ").";
+        showToast("Signed test issue verified & triaged (" + res.repo + ")", "ok");
+        return Promise.all([loadConnectors(), loadMetrics(), loadEvents()]);
+      })
+      .catch(function (err) {
+        banner.className = "alert-banner mt-12 mb-0";
+        banner.textContent = err.message;
+        showToast(err.message, "err");
+      })
+      .finally(function () {
+        btn.textContent = origLabel || "Send Signed Test Issue";
+        btn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
+      });
+  }
+
+  function resetGithubConnector() {
+    $("ghResetBtn").disabled = true;
+    apiJson("/connectors/github", { method: "DELETE" })
+      .then(function () {
+        $("ghSecretInput").value = "";
+        $("ghClearSecretInput").checked = false;
+        $("ghTestResultBanner").hidden = true;
+        showToast("GitHub connector settings reset", "ok");
+        return loadConnectors();
+      })
+      .catch(function (err) {
+        showToast(err.message, "err");
+      })
+      .finally(function () {
+        $("ghResetBtn").disabled = state.workspaceId === "default" && state.sandboxReadonly;
+      });
+  }
+
+  function saveGmailConnector(evt) {
+    evt.preventDefault();
+    var btn = $("gmSaveBtn");
+    var origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Saving...";
+
+    var payload = {
+      enabled: $("gmEnabledInput").checked,
+      user: $("gmUserInput").value.trim(),
+      clear_app_password: $("gmClearPasswordInput").checked,
+      imap_host: $("gmImapHostInput").value.trim() || "imap.gmail.com",
+      imap_port: Number($("gmImapPortInput").value || 993),
+      folder: $("gmFolderInput").value.trim() || "INBOX",
+      default_limit: Number($("gmLimitInput").value || 10),
+      unread_only: $("gmUnreadOnlyInput").checked,
+    };
+    var enteredPw = $("gmAppPasswordInput").value.trim();
+    if (enteredPw) payload.app_password = enteredPw;
+
+    apiJson("/connectors/gmail", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(function (saved) {
+        $("gmAppPasswordInput").value = "";
+        $("gmClearPasswordInput").checked = false;
+        $("gmTestResultBanner").hidden = false;
+        $("gmTestResultBanner").className = "alert-banner ok mt-12 mb-0";
+        $("gmTestResultBanner").textContent = "Saved Gmail connector (" + (saved.last_status || "updated") + ").";
+        showToast("Gmail connector saved", "ok");
+        return loadConnectors();
+      })
+      .catch(function (err) {
+        $("gmTestResultBanner").hidden = false;
+        $("gmTestResultBanner").className = "alert-banner mt-12 mb-0";
+        $("gmTestResultBanner").textContent = err.message;
+        showToast(err.message, "err");
+      })
+      .finally(function () {
+        btn.textContent = origLabel || "Save Gmail Settings";
+        btn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
+      });
+  }
+
+  function testGmailConnector() {
+    var btn = $("gmTestBtn");
+    var origLabel = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Testing...";
+
+    var banner = $("gmTestResultBanner");
+    banner.hidden = false;
+    banner.className = "alert-banner warn mt-12 mb-0";
+    banner.textContent = "Testing read-only Gmail IMAP connection...";
+
+    apiJson("/connectors/gmail/test", { method: "POST" })
+      .then(function (res) {
+        banner.className = "alert-banner ok mt-12 mb-0";
+        banner.textContent = res.message || ("Connected (" + res.unread_count + " unread / " + res.total_count + " total).");
+        showToast(
+          "Gmail connected (" + res.folder + "): " + res.unread_count + " unread, " + res.total_count + " total",
+          "ok"
+        );
+        return loadConnectors();
+      })
+      .catch(function (err) {
+        banner.className = "alert-banner mt-12 mb-0";
+        banner.textContent = err.message;
+        showToast(err.message, "err");
+        return loadConnectors();
+      })
+      .finally(function () {
+        btn.textContent = origLabel || "Test Connection";
+        btn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
+      });
+  }
+
+  function resetGmailConnector() {
+    var btn = $("gmResetBtn");
+    btn.disabled = true;
+    apiJson("/connectors/gmail", { method: "DELETE" })
+      .then(function () {
+        $("gmAppPasswordInput").value = "";
+        $("gmClearPasswordInput").checked = false;
+        $("gmTestResultBanner").hidden = true;
+        showToast("Gmail connector settings reset", "ok");
+        return loadConnectors();
+      })
+      .catch(function (err) {
+        showToast(err.message, "err");
+      })
+      .finally(function () {
+        btn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
+      });
+  }
+
   function loadHealthStatus() {
     return apiJson("/health")
       .then(function (h) {
@@ -450,16 +857,28 @@
           $("sidebarActiveModel").textContent = h.provider;
         }
         var c = h.connectors || {};
-        $("connDotGmail").className = "dot " + (c.gmail ? "dot-green" : "dot-gray");
-        $("connTextGmail").textContent = c.gmail ? "Connected" : "Unconfigured";
-        $("connDotGithub").className = "dot " + (c.github ? "dot-green" : "dot-gray");
-        $("connTextGithub").textContent = c.github ? "Configured" : "Dry Run";
-        $("connDotEmail").className = "dot " + (c.email ? "dot-green" : "dot-gray");
-        $("connTextEmail").textContent = c.email ? "Live SMTP/Resend" : "Dry Run";
+        var isLiveEmail = !h.actions_dry_run && Boolean(c.email) && (!state.workspaceId || state.workspaceId === "default");
+        $("connDotEmail").className = "dot " + (isLiveEmail ? "dot-green" : "dot-amber");
+        $("connTextEmail").textContent = isLiveEmail ? "Live SMTP/Resend" : "Dry Run (Safe Mode)";
       })
       .catch(function () {
         // non-blocking
       });
+  }
+
+  function syncPendingPolling(hasPending) {
+    if (hasPending) {
+      if (!state.pendingPollTimer) {
+        state.pendingPollTimer = setTimeout(function () {
+          state.pendingPollTimer = null;
+          loadMetrics();
+          loadEvents();
+        }, 1500);
+      }
+    } else if (state.pendingPollTimer) {
+      clearTimeout(state.pendingPollTimer);
+      state.pendingPollTimer = null;
+    }
   }
 
   function loadMetrics() {
@@ -467,21 +886,27 @@
       .then(function (m) {
         state.metrics = m;
         var st = m.by_status || {};
+        var queuedOrProc =
+          m.queued_or_processing !== undefined && m.queued_or_processing !== null
+            ? m.queued_or_processing
+            : ((st.queued || 0) + (st.processing || 0));
+        var totalEvents = Number(m.total_events || 0);
         $("navInboxCount").textContent = m.approval_queue_count || 0;
-        $("navAllCount").textContent = m.total_events || 0;
+        $("navAllCount").textContent = totalEvents;
         $("navDlqCount").textContent = m.dlq_count || 0;
         $("navKbCount").textContent = m.kb_chunk_count || 0;
         $("kbChunksBadge").textContent = (m.kb_chunk_count || 0) + " chunks";
 
         $("pillNeedsApproval").textContent = st.needs_approval || 0;
-        $("pillQueued").textContent = st.queued || 0;
+        $("pillQueued").textContent = queuedOrProc;
         $("pillApproved").textContent = st.approved || 0;
         $("pillSpam").textContent = st.processed || 0;
         $("pillFailed").textContent = st.failed || 0;
-        $("pillAll").textContent = m.total_events || 0;
+        $("pillAll").textContent = totalEvents;
 
         $("sidebarActiveModel").textContent = m.active_triage_provider || "fallback";
         renderAnalytics(m);
+        syncPendingPolling(queuedOrProc > 0);
         return m;
       })
       .catch(function (err) {
@@ -491,7 +916,12 @@
 
   function loadEvents() {
     var params = new URLSearchParams({ limit: "100" });
-    if (state.statusFilter) params.set("status", state.statusFilter);
+    if (state.statusFilter) {
+      params.set("status", state.statusFilter);
+      if (state.statusFilter === "queued") {
+        params.set("include_processing", "true");
+      }
+    }
     if (state.intentFilter) params.set("intent", state.intentFilter);
     if (state.searchQuery.trim()) params.set("search", state.searchQuery.trim());
 
@@ -499,6 +929,31 @@
       .then(function (data) {
         state.events = data.items || [];
         renderMessageList();
+
+        if (!state.intentFilter && !state.searchQuery.trim()) {
+          var visibleTotal = Math.max(Number(data.total || 0), state.events.length);
+          if (!state.statusFilter) {
+            $("navAllCount").textContent = visibleTotal;
+            $("pillAll").textContent = visibleTotal;
+          } else {
+            var curAll = Number($("navAllCount").textContent || 0);
+            if (visibleTotal > curAll) {
+              $("navAllCount").textContent = visibleTotal;
+              $("pillAll").textContent = visibleTotal;
+            }
+            if (state.statusFilter === "needs_approval") {
+              $("navInboxCount").textContent = visibleTotal;
+              $("pillNeedsApproval").textContent = visibleTotal;
+            } else if (state.statusFilter === "queued") {
+              $("pillQueued").textContent = visibleTotal;
+            }
+          }
+        }
+
+        var hasPendingRow = state.events.some(function (ev) {
+          return ev.status === "queued" || ev.status === "processing";
+        });
+        if (hasPendingRow) syncPendingPolling(true);
 
         var editingDraft = document.activeElement && document.activeElement.id === "composerTextarea";
         if (state.selectedEventId) {
@@ -916,7 +1371,13 @@
       });
   }
 
-  function sendTestInquiry() {
+  function sendTestInquiry(evt) {
+    var btn = (evt && evt.currentTarget) || $("formsSendTestBtn");
+    var origLabel = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Sending...";
+    }
     var payload = {
       source: "website_form",
       external_id: "demo_" + Date.now(),
@@ -924,20 +1385,27 @@
       sender_email: "elena@northstar.io",
       subject: "FastAPI Lead Triage & CRM Sync Pipeline",
       body: "Hi team, we want to build an automated lead triage portal with $25k budget and launch in 6 weeks.",
-      metadata: { submitted_from: "empty_state_cta" },
+      metadata: { submitted_from: "ui_test_cta" },
     };
-    apiJson("/webhooks/intake?sync=true", {
+    var intakeUrl = "/w/" + encodeURIComponent(state.workspaceId || "default") + "/intake";
+    apiJson(intakeUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     })
       .then(function (res) {
-        state.selectedEventId = res.event_id;
-        showToast("Test inquiry triaged cleanly", "ok");
+        if (res.event_id) state.selectedEventId = res.event_id;
+        showToast("Test inquiry sent! Triaging in Inbox...", "ok");
         return Promise.all([loadMetrics(), loadEvents()]);
       })
       .catch(function (err) {
         showToast(err.message, "err");
+      })
+      .finally(function () {
+        if (btn) {
+          btn.textContent = origLabel || "Send Test Form Inquiry";
+          btn.disabled = false;
+        }
       });
   }
 
@@ -994,23 +1462,68 @@
       });
   }
 
-  function syncGmailInbox() {
-    var btn = $("syncGmailBtn");
-    btn.disabled = true;
-    apiJson("/connectors/gmail/sync", { method: "POST" })
+  function runWorkspaceGmailSync(triggerBtn, resultBannerEl) {
+    var btn = triggerBtn || $("syncGmailBtn");
+    var origHtml = btn ? btn.innerHTML : "";
+    var isTextOnlyBtn = btn && btn.id === "gmSyncBtn";
+    if (btn) {
+      btn.disabled = true;
+      if (isTextOnlyBtn) {
+        btn.textContent = "Syncing...";
+      }
+    }
+    if (resultBannerEl) {
+      resultBannerEl.hidden = false;
+      resultBannerEl.className = "alert-banner warn mt-12 mb-0";
+      resultBannerEl.textContent = "Syncing Gmail inbox read-only...";
+    }
+
+    return apiJson("/connectors/gmail/sync", { method: "POST" })
       .then(function (data) {
-        showToast(
-          "Gmail synced: " + data.fetched + " fetched · " + data.queued_or_triaged + " triaged/queued · " + data.duplicate_skipped + " skipped",
-          data.failed > 0 ? "warn" : "ok"
-        );
-        return Promise.all([loadMetrics(), loadEvents()]);
+        var msg =
+          "Gmail synced: " +
+          data.fetched +
+          " fetched · " +
+          data.queued_or_triaged +
+          " queued/triaged · " +
+          data.duplicate_skipped +
+          " skipped";
+        showToast(msg, data.failed > 0 ? "warn" : "ok");
+        if (resultBannerEl) {
+          resultBannerEl.className = "alert-banner " + (data.failed > 0 ? "warn" : "ok") + " mt-12 mb-0";
+          resultBannerEl.textContent = msg;
+        }
+        return Promise.all([loadMetrics(), loadEvents(), loadConnectors()]);
       })
       .catch(function (err) {
-        showToast(err.message, "err");
+        var detail = String(err.message || "Gmail sync failed");
+        var isUnconf = err.status === 400 && (detail.indexOf("Widget & Connectors") !== -1 || detail.indexOf("GMAIL_IMAP_USER") !== -1);
+        if (resultBannerEl) {
+          resultBannerEl.className = "alert-banner mt-12 mb-0";
+          resultBannerEl.textContent = detail;
+        }
+        if (isUnconf) {
+          showToast("Configure Gmail first in Widget & Connectors -> Gmail IMAP", "warn");
+        } else {
+          showToast(detail, "err");
+        }
+        return loadConnectors();
       })
       .finally(function () {
-        btn.disabled = false;
+        if (btn) {
+          if (isTextOnlyBtn) {
+            btn.textContent = "Sync Now";
+            btn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
+          } else {
+            btn.innerHTML = origHtml;
+            btn.disabled = false;
+          }
+        }
       });
+  }
+
+  function syncGmailInbox() {
+    return runWorkspaceGmailSync($("syncGmailBtn"), null);
   }
 
   /* Knowledge Base View */
@@ -1373,18 +1886,27 @@
   }
 
   /* Real-Time SSE */
+  var SSE_EVENT_TYPES = [
+    "event_created",
+    "event_queued",
+    "event_processing",
+    "event_updated",
+    "event_triaged",
+    "event_approved",
+    "event_rejected",
+    "event_dlq",
+  ];
+
   function handleSseFrame(eventType, rawData) {
     var parsed = null;
     try { parsed = JSON.parse(rawData); } catch (_e) { parsed = null; }
     loadMetrics();
-    if (state.view === "inbox" || state.view === "all") {
-      loadEvents();
-      if (parsed && parsed.event_id && parsed.event_id === state.selectedEventId) {
-        var editing = document.activeElement && document.activeElement.id === "composerTextarea";
-        if (!editing) loadEventDetail(parsed.event_id);
-      }
-    } else if (state.view === "dlq") {
+    loadEvents();
+    if (state.view === "dlq") {
       loadDlqTable();
+    } else if ((state.view === "inbox" || state.view === "all") && parsed && parsed.event_id && parsed.event_id === state.selectedEventId) {
+      var editing = document.activeElement && document.activeElement.id === "composerTextarea";
+      if (!editing) loadEventDetail(parsed.event_id);
     }
   }
 
@@ -1427,7 +1949,7 @@
                   dataLines.push(line.slice(5).trim());
                 }
               });
-              if (dataLines.length && ["event_queued", "event_triaged", "event_approved", "event_rejected", "event_dlq"].indexOf(evType) !== -1) {
+              if (dataLines.length && SSE_EVENT_TYPES.indexOf(evType) !== -1) {
                 handleSseFrame(evType, dataLines.join("\n"));
               }
             });
@@ -1488,7 +2010,7 @@
       handleSseFrame(evt.type, evt.data);
     };
 
-    ["event_queued", "event_triaged", "event_approved", "event_rejected", "event_dlq"].forEach(function (t) {
+    SSE_EVENT_TYPES.forEach(function (t) {
       es.addEventListener(t, onSse);
     });
   }
@@ -1523,6 +2045,7 @@
       loadMetrics();
       loadEvents();
       loadHealthStatus();
+      loadConnectors();
     });
 
     $("shortcutsOpenBtn").addEventListener("click", function () {
@@ -1678,12 +2201,45 @@
     $("kbNewCancelBtn2").addEventListener("click", function () { $("kbNewModal").hidden = true; });
     $("kbNewForm").addEventListener("submit", submitNewKbDoc);
 
-    $("widgetCopyBtn").addEventListener("click", function () {
-      var txt = $("widgetEmbedCode").textContent;
+    function copyTextToClipboard(text, okMsg) {
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(function () { showToast("Embed code copied", "ok"); });
+        navigator.clipboard.writeText(text).then(function () {
+          showToast(okMsg, "ok");
+        });
       }
+    }
+
+    $("widgetCopyBtn").addEventListener("click", function () {
+      copyTextToClipboard($("widgetEmbedCode").textContent, "Snippet copied");
     });
+    $("formsCopySnippetBtn").addEventListener("click", function () {
+      copyTextToClipboard($("widgetEmbedCode").textContent, "Snippet copied");
+    });
+    $("formsSendTestBtn").addEventListener("click", sendTestInquiry);
+    $("formsTabBar").addEventListener("click", function (evt) {
+      var tabBtn = evt.target.closest("[data-forms-tab]");
+      if (!tabBtn) return;
+      state.formsTab = tabBtn.getAttribute("data-forms-tab") || "widget";
+      refreshWidgetSnippet();
+    });
+    $("connCreateWsBtn").addEventListener("click", openCreateWsModal);
+    $("ghCopyWebhookBtn").addEventListener("click", function () {
+      copyTextToClipboard($("ghWebhookUrlInput").value, "Webhook URL copied");
+    });
+    $("ghGenerateSecretBtn").addEventListener("click", function () {
+      $("ghSecretInput").value = generateHexSecret(16);
+      $("ghClearSecretInput").checked = false;
+      showToast("Generated 32-char secret — click Save GitHub Settings", "ok");
+    });
+    $("githubConnectorForm").addEventListener("submit", saveGithubConnector);
+    $("ghTestBtn").addEventListener("click", sendSignedGithubTest);
+    $("ghResetBtn").addEventListener("click", resetGithubConnector);
+    $("gmailConnectorForm").addEventListener("submit", saveGmailConnector);
+    $("gmTestBtn").addEventListener("click", testGmailConnector);
+    $("gmSyncBtn").addEventListener("click", function () {
+      runWorkspaceGmailSync($("gmSyncBtn"), $("gmTestResultBanner"));
+    });
+    $("gmResetBtn").addEventListener("click", resetGmailConnector);
     document.querySelectorAll("[data-preset]").forEach(function (btn) {
       btn.addEventListener("click", function () { applyPreset(btn.getAttribute("data-preset")); });
     });
@@ -1798,6 +2354,7 @@
   initWorkspaceSession();
   applyPreset("project");
   loadHealthStatus();
+  loadConnectors();
   loadMetrics();
   loadEvents();
   connectSse();

@@ -5,20 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import threading
 import time
 from collections.abc import Callable
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from app.context import ContextEnricher
 from app.db import EventRepository
 from app.events_bus import EventBroadcaster
+from app.gmail_poller import redact_secret
 from app.models import (
     EventResponse,
     IntakeEventRequest,
     WorkerStatusInfo,
     to_utc_iso,
     utc_now,
+    utc_now_iso,
 )
 from app.triage import Triager
 
@@ -58,6 +61,8 @@ class TriageWorker:
         triager_resolver: Callable[[str, Triager], tuple[Triager, bool]] | None = None,
         gmail_poller: GmailImapPoller | None = None,
         gmail_auto_sync_interval_seconds: int = 0,
+        workspace_gmail_poller_builder: Callable[[str], tuple[Any, bool]] | None = None,
+        gmail_sync_capable: bool = False,
     ) -> None:
         self.repo = repo
         self.triager = triager
@@ -72,6 +77,14 @@ class TriageWorker:
         self.triager_resolver = triager_resolver
         self.gmail_poller = gmail_poller
         self.gmail_auto_sync_interval_seconds = max(0, int(gmail_auto_sync_interval_seconds))
+        self.workspace_gmail_poller_builder = workspace_gmail_poller_builder
+        self._gmail_sync_capable = bool(
+            gmail_sync_capable or workspace_gmail_poller_builder is not None
+        )
+        self._gmail_failures: dict[str, int] = {}
+        self._gmail_backoff_lock = threading.Lock()
+        self._gmail_max_consecutive_failures = 3
+        self._has_enabled_gmail_hint: bool | None = None
         self._stop_event: asyncio.Event | None = None
         self._wake_event: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -146,6 +159,8 @@ class TriageWorker:
 
         if recovered:
             logger.info("Worker %s recovered expired lease for event %s", worker_id, job.event_id)
+
+        self._emit("event_updated", job)
 
         intake = self._event_to_intake(job)
         started = time.perf_counter()
@@ -233,12 +248,86 @@ class TriageWorker:
             if owns_triager:
                 active_triager.close()
 
+    def reset_gmail_backoff(self, workspace_id: str) -> None:
+        """Reset consecutive background Gmail failure backoff after manual test/sync or update."""
+        with self._gmail_backoff_lock:
+            self._gmail_failures.pop(workspace_id, None)
+
+    def notify_gmail_config_changed(self, has_enabled: bool | None = None) -> None:
+        """Update idle hint when a workspace configures, enables, disables, or deletes Gmail."""
+        self._has_enabled_gmail_hint = has_enabled
+
+    def run_all_workspace_gmail_syncs(self) -> int:
+        """Poll every enabled workspace Gmail connector independently with per-workspace backoff."""
+        if self.workspace_gmail_poller_builder is None:
+            return 0
+        enabled_rows = self.repo.list_enabled_connectors("gmail")
+        if not enabled_rows:
+            self._has_enabled_gmail_hint = False
+            return 0
+
+        self._has_enabled_gmail_hint = True
+        total_synced = 0
+        for rec in enabled_rows:
+            with self._gmail_backoff_lock:
+                failures = self._gmail_failures.get(rec.workspace_id, 0)
+            if failures >= self._gmail_max_consecutive_failures:
+                continue
+
+            secret_to_redact = ""
+            try:
+                poller, _ = self.workspace_gmail_poller_builder(rec.workspace_id)
+                secret_to_redact = getattr(poller, "app_password", "") or ""
+                summary = poller.sync_once(async_mode=True)
+                total_synced += int(summary.queued_or_triaged)
+                with self._gmail_backoff_lock:
+                    self._gmail_failures.pop(rec.workspace_id, None)
+                self.repo.update_connector_sync_state(
+                    rec.workspace_id,
+                    "gmail",
+                    last_status="connected",
+                    last_error="",
+                    last_sync_at=utc_now_iso(),
+                )
+            except Exception as exc:  # noqa: BLE001
+                safe_err = redact_secret(
+                    getattr(exc, "detail", None) or str(exc),
+                    secret_to_redact,
+                )
+                with self._gmail_backoff_lock:
+                    fail_count = self._gmail_failures.get(rec.workspace_id, 0) + 1
+                    self._gmail_failures[rec.workspace_id] = fail_count
+                logger.warning(
+                    "Background Gmail sync failed for workspace %s (%d/%d): %s",
+                    rec.workspace_id,
+                    fail_count,
+                    self._gmail_max_consecutive_failures,
+                    safe_err,
+                )
+                self.repo.update_connector_sync_state(
+                    rec.workspace_id,
+                    "gmail",
+                    last_status="error",
+                    last_error=safe_err,
+                    last_sync_at=None,
+                )
+        return total_synced
+
     def run_gmail_sync_once(self) -> int:
         """Run one synchronous Gmail IMAP poll cycle; returns count of new items queued/triaged."""
-        if self.gmail_poller is None:
-            return 0
-        summary = self.gmail_poller.sync_once()
-        return int(summary.queued_or_triaged)
+        total = 0
+        default_synced_via_db = False
+        if self.workspace_gmail_poller_builder is not None:
+            enabled = self.repo.list_enabled_connectors("gmail")
+            default_synced_via_db = any(r.workspace_id == "default" for r in enabled)
+            if enabled:
+                total += self.run_all_workspace_gmail_syncs()
+            else:
+                self._has_enabled_gmail_hint = False
+        if self.gmail_poller is not None and not default_synced_via_db:
+            summary = self.gmail_poller.sync_once()
+            total += int(summary.queued_or_triaged)
+        return total
 
     async def _gmail_sync_loop(self) -> None:
         assert self._stop_event is not None
@@ -251,6 +340,8 @@ class TriageWorker:
                 pass
             if self._stop_event.is_set():
                 break
+            if self.gmail_poller is None and self._has_enabled_gmail_hint is False:
+                continue
             try:
                 await asyncio.to_thread(self.run_gmail_sync_once)
             except Exception as exc:  # noqa: BLE001
@@ -319,7 +410,9 @@ class TriageWorker:
             asyncio.create_task(self._worker_loop(i + 1), name=f"siftpane-worker-{i + 1}")
             for i in range(self.concurrency)
         ]
-        if self.gmail_poller is not None and self.gmail_auto_sync_interval_seconds > 0:
+        if self.gmail_auto_sync_interval_seconds > 0 and (
+            self.gmail_poller is not None or self._gmail_sync_capable
+        ):
             self._tasks.append(
                 asyncio.create_task(self._gmail_sync_loop(), name="siftpane-gmail-sync")
             )

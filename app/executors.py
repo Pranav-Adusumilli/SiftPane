@@ -78,6 +78,7 @@ class EmailReplyExecutor(ActionExecutor):
         smtp_username: str = "",
         smtp_password: str = "",
         timeout_seconds: float = 10.0,
+        dry_run: bool = False,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.resend_api_key = resend_api_key.strip()
@@ -87,6 +88,7 @@ class EmailReplyExecutor(ActionExecutor):
         self.smtp_username = smtp_username.strip()
         self.smtp_password = smtp_password.strip()
         self.timeout_seconds = timeout_seconds
+        self.dry_run = bool(dry_run)
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             timeout=timeout_seconds,
@@ -128,6 +130,13 @@ class EmailReplyExecutor(ActionExecutor):
         )
         recipient = (event.sender_email or "").strip()
         subject_line = f"Re: {event.subject}" if event.subject else "Re: Your Inquiry"
+
+        if self.dry_run:
+            target_label = recipient or "no-recipient"
+            return ExecutorOutcome(
+                status="dry_run",
+                external_ref=f"dry-run:email:{target_label}:{event.event_id[:12]}",
+            )
 
         if self.resend_api_key and recipient:
             resp = self._client.post(
@@ -182,6 +191,7 @@ class GitHubEscalationExecutor(ActionExecutor):
         github_token: str = "",
         target_repo: str = "",
         timeout_seconds: float = 10.0,
+        dry_run: bool = False,
         http_client: httpx.Client | None = None,
     ) -> None:
         self.github_token = github_token.strip()
@@ -190,6 +200,7 @@ class GitHubEscalationExecutor(ActionExecutor):
             raise ValueError(f"Invalid GITHUB_TARGET_REPO format (expected owner/repo): {cleaned_repo!r}")
         self.target_repo = cleaned_repo
         self.timeout_seconds = timeout_seconds
+        self.dry_run = bool(dry_run)
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             timeout=timeout_seconds,
@@ -236,7 +247,7 @@ class GitHubEscalationExecutor(ActionExecutor):
             f"#### Original Inquiry\n{event.body[:2000]}"
         )
 
-        if self.github_token and self.target_repo:
+        if not self.dry_run and self.github_token and self.target_repo:
             url = f"https://api.github.com/repos/{self.target_repo}/issues"
             resp = self._client.post(
                 url,
@@ -318,11 +329,13 @@ class ActionDispatcher:
                     smtp_username=smtp_username,
                     smtp_password=smtp_password,
                     timeout_seconds=settings.webhook_timeout_seconds,
+                    dry_run=settings.actions_dry_run,
                 ),
                 GitHubEscalationExecutor(
                     github_token=settings.github_token,
                     target_repo=settings.github_target_repo,
                     timeout_seconds=settings.webhook_timeout_seconds,
+                    dry_run=settings.actions_dry_run,
                 ),
             ],
         )

@@ -20,7 +20,7 @@
 
 SiftPane turns noisy incoming customer emails, embedded contact-form submissions, and GitHub issues into grounded, human-approved replies—without sacrificing determinism, tenant isolation, or cost control:
 
-- **Multi-Channel Ingestion & Outbox Deduplication:** Accept inquiries from a 1-line Shadow-DOM website widget (`/w/{workspace_id}/intake`), read-only Gmail IMAP sync (`IMAP4_SSL` with `readonly=True`), inbound email webhooks (Postmark/SendGrid/Mailgun/Resend style payloads with quoted-chain stripping), and HMAC-verified GitHub issue/comment webhooks. Every event is hashed deterministically (`SHA-256` of source, `external_id`, and normalized body) to skip duplicate deliveries cleanly before enqueueing work to the lease-based background `TriageWorker`.
+- **Multi-Channel Ingestion & Outbox Deduplication:** Accept inquiries from per-workspace encrypted connectors—Forms & a 1-line Shadow-DOM embed widget (copyable Widget/HTML/Webhook snippets routing to `/w/{workspace_id}/intake`), read-only Gmail IMAP (`Test Connection`, `Sync Now`, and idle-safe multi-tenant polling via `IMAP4_SSL` with `readonly=True`), inbound email webhooks (Postmark/SendGrid/Mailgun/Resend style payloads with quoted-chain stripping), and per-workspace HMAC-SHA256 GitHub webhooks (`/w/{workspace_id}/webhooks/github` + 1-click signed test issue). Every event is hashed deterministically (`SHA-256` of source, `external_id`, and normalized body) to skip duplicate deliveries cleanly before enqueueing work to the lease-based background `TriageWorker`.
 - **Stateless Database-Backed RAG & Memory:** Ground every draft in workspace-scoped Markdown playbooks stored inside the database (`kb_docs` + `kb_chunks`)—indexed with **SQLite FTS5 BM25** locally and **PostgreSQL `tsvector` + GIN** in production so uploaded tenant documents survive Render container restarts—combined with corporate-domain sender history and closed-loop human feedback (`edited_approval` / `rejection`).
 - **Strict Human-in-the-Loop (HITL) Guardrail:** Non-spam inquiries always land in `needs_approval` (`requires_human_approval=True` is enforced post-validation regardless of prompt-injection attempts inside untrusted payloads). Outbound emails (`send_email_reply`) and high-priority bug escalations (`create_github_issue`) stay strictly gated behind approval, default safely to `dry_run` when credentials are unconfigured, and track execution keys in `action_executions` so retries never double-send.
 - **Multi-Tenant Workspace Model:** Explore curated inquiries safely in the read-only `'default'` Public Sandbox at `/app`, or create an isolated `ws_*` tenant workspace in one click (`POST /workspaces`) with a one-time `sp_live_*` API key stored client-side in `localStorage`, Fernet-encrypted BYOK LLM settings, and a scoped embed widget.
@@ -31,7 +31,7 @@ SiftPane turns noisy incoming customer emails, embedded contact-form submissions
 
 ```text
   Gmail (IMAP readonly)   Embed Widget (/widget.js)   GitHub Webhooks       Inbound Email
-  POST /connectors/...    POST /w/{ws_id}/intake      POST /webhooks/github POST /webhooks/email
+  POST /connectors/...    POST /w/{ws_id}/intake      POST /w/{ws_id}/webhooks/github  POST /webhooks/email
          │                           │                         │                    │
          └───────────────────────────┴─────────────────────────┴────────────────────┘
                                                        │
@@ -59,7 +59,7 @@ SiftPane turns noisy incoming customer emails, embedded contact-form submissions
                                                                   └─► ActionDispatcher (dry_run / Resend / GitHub)
 ```
 
-> **Stateless Containers:** All workspace KB documents (`kb_docs`), chunk indexes (`kb_chunks`), events, audit logs, action ledgers, and encrypted tenant BYOK configs live in Postgres (`DATABASE_URL`) or SQLite (`DATABASE_PATH`), keeping Render containers completely stateless across restarts.
+> **Stateless Containers:** All workspace KB documents (`kb_docs`), chunk indexes (`kb_chunks`), events, audit logs, action ledgers, and Fernet-encrypted tenant connectors (`workspace_connectors`) / BYOK configs live in Postgres (`DATABASE_URL`) or SQLite (`DATABASE_PATH`), keeping Render containers completely stateless across restarts.
 
 ---
 
@@ -83,7 +83,7 @@ SiftPane turns noisy incoming customer emails, embedded contact-form submissions
 
 ### 1. Automated Suite & Local Evaluation (`evals/golden_dataset.json`)
 
-- **Test Suite (`pytest -v`):** **68 passed, 0 failed** across all 11 test modules in `tests/` (covering idempotency, worker lease recovery, DLQ, SQLite FTS5 RAG, closed-loop feedback, multi-tenant isolation, Fernet encryption, rate limiting, SSRF, CSP/DOM contracts, Gmail IMAP mocking, stateless DB-backed KB persistence, and `/livez` + worker wakeups).
+- **Test Suite (`pytest -v`):** **85 passed, 0 failed** across all 14 test modules in `tests/` (covering idempotency, worker lease recovery, DLQ, SQLite FTS5 RAG, closed-loop feedback, multi-tenant isolation, Fernet encryption, rate limiting, SSRF, CSP/DOM contracts, Gmail IMAP mocking, stateless DB-backed KB persistence, `/livez` + worker wakeups, and Sprint 6 per-workspace encrypted Forms/GitHub/Gmail connectors).
 - **Golden Dataset Benchmark (`python cli.py eval --provider fallback --format table`):**
 
 | Metric | `deterministic_fallback` | `openai_compatible:qwen3:4b` (Local RTX 3060 Reference) |
@@ -227,8 +227,8 @@ SiftPane ships with [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), an
 │   └── golden_dataset.json
 ├── knowledge_base/        # Starter Markdown docs seeded into 'default' kb_docs
 ├── scripts/
-│   └── prod_audit.py      # Non-destructive Sprint 5 live deployment audit script
-├── tests/                 # 11 pytest modules (68 tests)
+│   └── prod_audit.py      # Non-destructive Sprint 6 live deployment audit script (34 checks)
+├── tests/                 # Automated pytest suite (unit, security, E2E, stress, Sprint 6)
 ├── .github/workflows/ci.yml
 ├── cli.py
 ├── Dockerfile
@@ -243,7 +243,7 @@ SiftPane ships with [Dockerfile](Dockerfile), [.dockerignore](.dockerignore), an
 | :--- | :--- |
 | **UI & Static Assets** | `GET /` (landing page), `GET /app` (inbox UI), `GET /ui/app.js`, `GET /ui/styles.css`, `GET /ui/landing.js`, `GET /ui/favicon.svg`, `GET /widget.js`, `GET /widget/demo` |
 | **Health & Metrics** | `GET /livez` (DB-free liveness), `GET /health` (DB + worker check), `GET /metrics` |
-| **Ingestion & Connectors** | `POST /webhooks/intake` (`OPTIONS` CORS), `POST /w/{workspace_id}/intake` (`OPTIONS` CORS), `POST /webhooks/github`, `POST /webhooks/email`, `POST /connectors/gmail/sync` |
+| **Ingestion & Connectors** | `POST /webhooks/intake` (`OPTIONS` CORS), `POST /w/{workspace_id}/intake` (`OPTIONS` CORS), `POST /w/{workspace_id}/webhooks/github`, `POST /webhooks/github`, `POST /webhooks/email`, `GET /connectors`, `PUT/DELETE /connectors/github`, `POST /connectors/github/test`, `PUT/DELETE /connectors/gmail`, `POST /connectors/gmail/test`, `POST /connectors/gmail/sync` |
 | **Workspaces & Settings** | `POST /workspaces`, `GET /settings/runtime`, `PUT /settings/runtime`, `POST /settings/runtime/test` |
 | **Inbox, SSE & HITL Actions** | `GET /events`, `GET /events/stream`, `GET /events/{event_id}`, `POST /events/{event_id}/approve`, `POST /events/{event_id}/reject`, `POST /events/{event_id}/replay`, `POST /retry-failed` |
 | **DLQ, Knowledge Base, Feedback & Evals** | `GET /dlq`, `POST /dlq/{event_id}/requeue`, `POST /dlq/requeue-all`, `GET /knowledge-base`, `POST /knowledge-base/reindex`, `GET /knowledge-base/docs`, `POST /knowledge-base/docs`, `GET/PUT/DELETE /knowledge-base/docs/{filename}`, `GET /feedback-examples`, `POST /evals/run` |

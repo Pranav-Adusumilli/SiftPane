@@ -1,11 +1,14 @@
-"""Non-destructive Sprint 5 production audit script for SiftPane on Render + Neon Postgres."""
+"""Non-destructive Sprint 6 production audit script for SiftPane on Render + Neon Postgres."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from dataclasses import dataclass
@@ -14,6 +17,7 @@ import httpx
 
 DEFAULT_BASE_URL = "https://siftpane.onrender.com"
 INLINE_SCRIPT_RE = re.compile(r"<script(?![^>]*\bsrc=)[^>]*>", re.IGNORECASE)
+INLINE_STYLE_RE = re.compile(r"\bstyle\s*=", re.IGNORECASE)
 LEGACY_BRAND_RE = re.compile(r"triagepulse", re.IGNORECASE)
 SECRET_LEAK_RE = re.compile(
     r"(postgres(?:ql)?://|npg_|sk-[a-zA-Z0-9]{10,}|Traceback \(most recent call last\)|password=)",
@@ -209,6 +213,26 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
                 else "; ".join(issues),
             )
 
+        # Sprint 6 CSP / Zero-inline-style check across landing CTAs & #viewWidget
+        inline_style_issues: list[str] = []
+        for path in ("/", "/app"):
+            html_body = pages_html[path][0].text
+            if INLINE_SCRIPT_RE.search(html_body):
+                inline_style_issues.append(f"{path}: inline <script>")
+            if INLINE_STYLE_RE.search(html_body):
+                inline_style_issues.append(f"{path}: inline style= attribute")
+        _record(
+            results,
+            "2. Security & CSP",
+            "Zero inline style= & <script> (/ & /app)",
+            len(inline_style_issues) == 0,
+            "200/200",
+            0.0,
+            "0 inline <script> and 0 inline style= attributes across / and /app"
+            if not inline_style_issues
+            else "; ".join(inline_style_issues),
+        )
+
         # 3. Public Sandbox (default) Read-Only Verification
         t0 = time.perf_counter()
         def_res = client.get("/events", headers=default_headers, timeout=20.0)
@@ -224,6 +248,45 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
             passed = False
             detail = f"detail={def_res.text[:180]}"
         _record(results, "3. Public Sandbox", "GET /events (default read-only)", passed, str(def_res.status_code), def_ms, detail)
+
+        # Public sandbox connector guard (unauthenticated 'default')
+        t0 = time.perf_counter()
+        def_conn_res = client.get("/connectors", timeout=20.0)
+        def_conn_ms = _ms(t0)
+        def_conn_json = def_conn_res.json() if def_conn_res.status_code == 200 else {}
+        def_conn_ok = (
+            def_conn_res.status_code == 200
+            and def_conn_json.get("sandbox_readonly") is True
+            and def_conn_json.get("actions_dry_run") is True
+            and def_conn_json.get("outbound_email_live") is False
+        )
+        _record(
+            results,
+            "3. Public Sandbox",
+            "GET /connectors (default read-only)",
+            def_conn_ok,
+            str(def_conn_res.status_code),
+            def_conn_ms,
+            (
+                f"sandbox_readonly={def_conn_json.get('sandbox_readonly')}, "
+                f"actions_dry_run={def_conn_json.get('actions_dry_run')}, "
+                f"outbound_email_live={def_conn_json.get('outbound_email_live')}"
+            ),
+        )
+
+        t0 = time.perf_counter()
+        def_gh_put = client.put("/connectors/github", json={"enabled": True}, timeout=20.0)
+        def_gm_sync = client.post("/connectors/gmail/sync", timeout=20.0)
+        def_write_ms = _ms(t0)
+        _record(
+            results,
+            "3. Public Sandbox",
+            "Default connector writes blocked (403)",
+            def_gh_put.status_code == 403 and def_gm_sync.status_code == 403,
+            f"{def_gh_put.status_code}/{def_gm_sync.status_code}",
+            def_write_ms,
+            "Unauthenticated PUT /connectors/github and POST /connectors/gmail/sync rejected",
+        )
 
         # 4. Multi-Tenant Workspace Creation (max 2) & E2E Flow
         t0 = time.perf_counter()
@@ -565,6 +628,180 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
             ),
         )
 
+        # 6. Sprint 6 Per-Workspace Connectors (GitHub E2E, Isolation, Gmail SSRF, Cleanup)
+        # Executed before 5d rate-limit saturation so webhook endpoints have full quota.
+        gh_secret = f"sp_gh_audit_{ts}_{secrets.token_hex(6)}"
+        t0 = time.perf_counter()
+        gh_put_res = client.put(
+            "/connectors/github",
+            headers=ws_a_headers,
+            json={
+                "enabled": True,
+                "repo_filter": "acme/prod-audit",
+                "webhook_secret": gh_secret,
+            },
+            timeout=20.0,
+        )
+        gh_put_ms = _ms(t0)
+        gh_put_json = gh_put_res.json() if gh_put_res.status_code == 200 else {}
+        gh_put_ok = (
+            gh_put_res.status_code == 200
+            and gh_put_json.get("has_webhook_secret") is True
+            and gh_put_json.get("configured") is True
+            and gh_secret not in gh_put_res.text
+        )
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "PUT /connectors/github (WS-A no leak)",
+            gh_put_ok,
+            str(gh_put_res.status_code),
+            gh_put_ms,
+            (
+                f"has_webhook_secret={gh_put_json.get('has_webhook_secret')}, "
+                f"masked={gh_put_json.get('webhook_secret_masked')!r}"
+            ),
+        )
+
+        ping_payload = json.dumps(
+            {"zen": "Keep it logically awesome.", "repository": {"full_name": "acme/prod-audit"}},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        t0 = time.perf_counter()
+        gh_bad_sig = client.post(
+            f"/w/{ws_a_id}/webhooks/github",
+            headers={
+                "X-GitHub-Event": "issues",
+                "X-Hub-Signature-256": "sha256=deadbeefdeadbeef",
+                "Content-Type": "application/json",
+            },
+            content=ping_payload,
+            timeout=20.0,
+        )
+        gh_bad_ms = _ms(t0)
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "POST /w/{ws_a}/webhooks/github (bad sig)",
+            gh_bad_sig.status_code == 401,
+            str(gh_bad_sig.status_code),
+            gh_bad_ms,
+            "Invalid X-Hub-Signature-256 rejected",
+        )
+
+        valid_sig = "sha256=" + hmac.new(gh_secret.encode("utf-8"), ping_payload, hashlib.sha256).hexdigest()
+        t0 = time.perf_counter()
+        gh_ping_res = client.post(
+            f"/w/{ws_a_id}/webhooks/github",
+            headers={
+                "X-GitHub-Event": "ping",
+                "X-Hub-Signature-256": valid_sig,
+                "Content-Type": "application/json",
+            },
+            content=ping_payload,
+            timeout=20.0,
+        )
+        gh_ping_ms = _ms(t0)
+        gh_ping_json = gh_ping_res.json() if gh_ping_res.status_code == 200 else {}
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "POST /w/{ws_a}/webhooks/github (ping)",
+            gh_ping_res.status_code == 200 and gh_ping_json.get("ignored") is True,
+            str(gh_ping_res.status_code),
+            gh_ping_ms,
+            f"ignored={gh_ping_json.get('ignored')}, reason={gh_ping_json.get('reason')!r}",
+        )
+
+        t0 = time.perf_counter()
+        gh_test_res = client.post("/connectors/github/test", headers=ws_a_headers, timeout=20.0)
+        gh_test_ms = _ms(t0)
+        gh_test_json = gh_test_res.json() if gh_test_res.status_code == 200 else {}
+        gh_ev_id = str(gh_test_json.get("event_id", ""))
+        gh_a_get = client.get(f"/events/{gh_ev_id}", headers=ws_a_headers, timeout=20.0) if gh_ev_id else None
+        gh_b_get = client.get(f"/events/{gh_ev_id}", headers=ws_b_headers, timeout=20.0) if gh_ev_id else None
+        gh_test_ok = (
+            gh_test_res.status_code == 200
+            and gh_test_json.get("ok") is True
+            and gh_test_json.get("signature_verified") is True
+            and bool(gh_ev_id)
+            and gh_a_get is not None
+            and gh_a_get.status_code == 200
+            and gh_b_get is not None
+            and gh_b_get.status_code in {403, 404}
+        )
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "POST /connectors/github/test & iso",
+            gh_test_ok,
+            f"{gh_test_res.status_code}/{gh_a_get.status_code if gh_a_get else 0}/{gh_b_get.status_code if gh_b_get else 0}",
+            gh_test_ms,
+            f"event_id={gh_ev_id[:12]}..., repo={gh_test_json.get('repo')!r}",
+        )
+
+        t0 = time.perf_counter()
+        ws_b_conn_res = client.get("/connectors", headers=ws_b_headers, timeout=20.0)
+        ws_b_conn_ms = _ms(t0)
+        ws_b_gh = {}
+        if ws_b_conn_res.status_code == 200:
+            for item in ws_b_conn_res.json().get("items", []):
+                if item.get("connector_type") == "github":
+                    ws_b_gh = item
+                    break
+        ws_b_iso_ok = (
+            ws_b_conn_res.status_code == 200
+            and ws_b_gh.get("enabled") is False
+            and ws_b_gh.get("configured") is False
+            and ws_b_gh.get("has_webhook_secret") is False
+        )
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "GET /connectors (WS-B isolation)",
+            ws_b_iso_ok,
+            str(ws_b_conn_res.status_code),
+            ws_b_conn_ms,
+            f"ws_b_github_configured={ws_b_gh.get('configured')}, status={ws_b_gh.get('last_status')}",
+        )
+
+        t0 = time.perf_counter()
+        gm_ssrf_res = client.put(
+            "/connectors/gmail",
+            headers=ws_a_headers,
+            json={
+                "enabled": True,
+                "user": "audit@gmail.com",
+                "app_password": "abcdefghijklmnop",
+                "imap_host": "169.254.169.254",
+            },
+            timeout=20.0,
+        )
+        gm_ssrf_ms = _ms(t0)
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "PUT /connectors/gmail SSRF (169.254.169.254)",
+            gm_ssrf_res.status_code == 400,
+            str(gm_ssrf_res.status_code),
+            gm_ssrf_ms,
+            f"detail={gm_ssrf_res.text[:140]}",
+        )
+
+        t0 = time.perf_counter()
+        gh_del_res = client.delete("/connectors/github", headers=ws_a_headers, timeout=20.0)
+        gh_del_ms = _ms(t0)
+        gh_del_json = gh_del_res.json() if gh_del_res.status_code == 200 else {}
+        _record(
+            results,
+            "6. Sprint 6 Connectors",
+            "DELETE /connectors/github (cleanup)",
+            gh_del_res.status_code == 200 and gh_del_json.get("deleted") is True,
+            str(gh_del_res.status_code),
+            gh_del_ms,
+            f"deleted={gh_del_json.get('deleted')}",
+        )
+
         # 5d. Rate Limiting (429 + Retry-After) - runs LAST with fixed external_id
         t0 = time.perf_counter()
         rl_status = 0
@@ -621,7 +858,7 @@ def format_markdown_report(results: list[CheckResult], meta: dict[str, object]) 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Non-destructive Sprint 5 live production audit")
+    parser = argparse.ArgumentParser(description="Non-destructive Sprint 6 live production audit")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument(
         "--admin-api-key",

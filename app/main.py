@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import ipaddress
 import json
 import logging
+import re
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -48,22 +51,33 @@ from app.db import (
 from app.events_bus import EventBroadcaster
 from app.executors import ActionDispatcher
 from app.gmail_poller import (
+    _EMAIL_LIKE_RE,
+    _validate_imap_host,
     GmailAuthError,
     GmailImapPoller,
     GmailNotConfiguredError,
     GmailSyncError,
     GmailUnsafeHostError,
+    redact_secret,
 )
 from app.models import (
     AdapterIgnoredResponse,
     ApproveRequest,
+    ConnectorDeleteResponse,
+    ConnectorStatusItem,
+    ConnectorType,
+    ConnectorsListResponse,
     DLQRequeueAllResponse,
     DLQRequeueResponse,
     EventDetailResponse,
     EventListResponse,
     EventStatus,
     FeedbackListResponse,
+    GitHubConnectorUpdateRequest,
+    GitHubTestResponse,
+    GmailConnectorUpdateRequest,
     GmailSyncSummary,
+    GmailTestResponse,
     IntakeEventRequest,
     IntakeResponse,
     IntentType,
@@ -86,7 +100,9 @@ from app.models import (
     RuntimeTestResponse,
     WorkspaceCreateRequest,
     WorkspaceCreateResponse,
+    WorkspaceConnectorRecord,
     WorkspaceRecord,
+    utc_now_iso,
 )
 from app.notifier import ActionNotifier
 from app.pipeline import TriagePipeline
@@ -150,6 +166,222 @@ def _mask_secret(secret: str) -> str:
     return mask_secret(secret)
 
 
+def _safe_json_dict(raw: str) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _try_decrypt_secrets(cipher: SecretCipher, token: str) -> tuple[dict[str, Any], str]:
+    if not token:
+        return {}, ""
+    try:
+        return cipher.decrypt_json(token), ""
+    except ValueError:
+        return {}, "Stored credentials could not be decrypted with the active ENCRYPTION_KEY."
+
+
+def _resolve_connector_secret(
+    *,
+    entered_secret: str,
+    clear_secret: bool,
+    existing: WorkspaceConnectorRecord | None,
+    cipher: SecretCipher,
+    secret_key: str,
+) -> str:
+    if clear_secret:
+        return ""
+    if entered_secret:
+        return entered_secret
+    if existing is not None and existing.encrypted_secrets:
+        try:
+            existing_secrets = cipher.decrypt_json(existing.encrypted_secrets)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Stored {secret_key} could not be decrypted; re-enter or clear it.",
+            ) from exc
+        return str(existing_secrets.get(secret_key) or "")
+    return ""
+
+
+def _connector_webhook_url(workspace_id: str, connector_type: ConnectorType) -> str | None:
+    if connector_type == "forms":
+        return f"/w/{workspace_id}/intake" if workspace_id != "default" else "/webhooks/intake"
+    if connector_type == "github":
+        return (
+            f"/w/{workspace_id}/webhooks/github"
+            if workspace_id != "default"
+            else "/webhooks/github"
+        )
+    return None
+
+
+def _build_connector_status_item(
+    ws_id: str,
+    connector_type: ConnectorType,
+    rec: WorkspaceConnectorRecord | None,
+    host_settings: Settings,
+    cipher: SecretCipher,
+) -> ConnectorStatusItem:
+    webhook_url = _connector_webhook_url(ws_id, connector_type)
+    is_default = ws_id == "default"
+
+    if connector_type == "forms":
+        if rec is not None:
+            cfg = _safe_json_dict(rec.config_json)
+            secrets_map, dec_err = _try_decrypt_secrets(cipher, rec.encrypted_secrets)
+            wh_sec = str(secrets_map.get("webhook_secret") or "")
+            return ConnectorStatusItem(
+                connector_type="forms",
+                enabled=rec.enabled,
+                configured=True,
+                webhook_url=webhook_url,
+                config=cfg,
+                has_webhook_secret=bool(wh_sec),
+                webhook_secret_masked=_mask_secret(wh_sec) if wh_sec else "",
+                last_sync_at=rec.last_sync_at,
+                last_status=rec.last_status,
+                last_error=rec.last_error or dec_err,
+                updated_at=rec.updated_at,
+            )
+        wh_sec = host_settings.webhook_secret if is_default else ""
+        return ConnectorStatusItem(
+            connector_type="forms",
+            enabled=True,
+            configured=True,
+            webhook_url=webhook_url,
+            config={},
+            has_webhook_secret=bool(wh_sec),
+            webhook_secret_masked=_mask_secret(wh_sec) if wh_sec else "",
+            last_status="configured",
+            last_error="",
+        )
+
+    if connector_type == "github":
+        if rec is not None:
+            raw_cfg = _safe_json_dict(rec.config_json)
+            cfg = {"repo_filter": str(raw_cfg.get("repo_filter") or "")}
+            secrets_map, dec_err = _try_decrypt_secrets(cipher, rec.encrypted_secrets)
+            wh_sec = str(secrets_map.get("webhook_secret") or "")
+            has_sec = bool(wh_sec)
+            return ConnectorStatusItem(
+                connector_type="github",
+                enabled=rec.enabled,
+                configured=has_sec,
+                webhook_url=webhook_url,
+                config=cfg,
+                has_webhook_secret=has_sec,
+                webhook_secret_masked=_mask_secret(wh_sec) if has_sec else "",
+                last_sync_at=rec.last_sync_at,
+                last_status=rec.last_status,
+                last_error=rec.last_error or dec_err,
+                updated_at=rec.updated_at,
+            )
+        if is_default:
+            wh_sec = host_settings.github_webhook_secret
+            has_sec = bool(wh_sec)
+            has_escalation = bool(host_settings.github_token and host_settings.github_target_repo)
+            configured = has_sec or has_escalation
+            last_status = (
+                "configured"
+                if has_sec
+                else ("dry_run" if has_escalation else "unconfigured")
+            )
+            return ConnectorStatusItem(
+                connector_type="github",
+                enabled=configured,
+                configured=configured,
+                webhook_url=webhook_url,
+                config={"repo_filter": host_settings.github_target_repo},
+                has_webhook_secret=has_sec,
+                webhook_secret_masked=_mask_secret(wh_sec) if has_sec else "",
+                last_status=last_status,
+                last_error="",
+            )
+        return ConnectorStatusItem(
+            connector_type="github",
+            enabled=False,
+            configured=False,
+            webhook_url=webhook_url,
+            config={"repo_filter": ""},
+            last_status="unconfigured",
+            last_error="",
+        )
+
+    # Gmail IMAP connector
+    if rec is not None:
+        raw_cfg = _safe_json_dict(rec.config_json)
+        cfg = {
+            "user": str(raw_cfg.get("user") or ""),
+            "imap_host": str(raw_cfg.get("imap_host") or "imap.gmail.com"),
+            "imap_port": int(raw_cfg.get("imap_port") or 993),
+            "folder": str(raw_cfg.get("folder") or "INBOX"),
+            "unread_only": bool(raw_cfg.get("unread_only", True)),
+            "default_limit": int(raw_cfg.get("default_limit") or 10),
+        }
+        secrets_map, dec_err = _try_decrypt_secrets(cipher, rec.encrypted_secrets)
+        app_pw = str(secrets_map.get("app_password") or "")
+        has_pw = bool(app_pw)
+        return ConnectorStatusItem(
+            connector_type="gmail",
+            enabled=rec.enabled,
+            configured=bool(cfg["user"] and has_pw),
+            webhook_url=None,
+            config=cfg,
+            has_app_password=has_pw,
+            app_password_masked=_mask_secret(app_pw) if has_pw else "",
+            last_sync_at=rec.last_sync_at,
+            last_status=rec.last_status,
+            last_error=rec.last_error or dec_err,
+            updated_at=rec.updated_at,
+        )
+
+    if is_default:
+        app_pw = host_settings.gmail_imap_app_password
+        has_pw = bool(app_pw)
+        configured = bool(host_settings.gmail_imap_user and has_pw)
+        return ConnectorStatusItem(
+            connector_type="gmail",
+            enabled=configured,
+            configured=configured,
+            webhook_url=None,
+            config={
+                "user": host_settings.gmail_imap_user,
+                "imap_host": host_settings.gmail_imap_host,
+                "imap_port": host_settings.gmail_imap_port,
+                "folder": host_settings.gmail_imap_folder,
+                "unread_only": host_settings.gmail_poll_unread_only,
+                "default_limit": host_settings.gmail_poll_limit,
+            },
+            has_app_password=has_pw,
+            app_password_masked=_mask_secret(app_pw) if has_pw else "",
+            last_status="configured" if configured else "unconfigured",
+            last_error="",
+        )
+
+    return ConnectorStatusItem(
+        connector_type="gmail",
+        enabled=False,
+        configured=False,
+        webhook_url=None,
+        config={
+            "user": "",
+            "imap_host": "imap.gmail.com",
+            "imap_port": 993,
+            "folder": "INBOX",
+            "unread_only": True,
+            "default_limit": 10,
+        },
+        last_status="unconfigured",
+        last_error="",
+    )
+
+
 def _validate_runtime_base_url(url: str, *, allow_private_webhooks: bool = False) -> str:
     cleaned = url.strip().rstrip("/")
     parsed = urlparse(cleaned)
@@ -187,6 +419,51 @@ def _validate_runtime_base_url(url: str, *, allow_private_webhooks: bool = False
     return cleaned
 
 
+def _has_host_outbound_email(settings: Settings) -> bool:
+    return bool(
+        settings.resend_api_key
+        or settings.smtp_host
+        or (
+            settings.gmail_auto_send_smtp
+            and settings.gmail_imap_user
+            and settings.gmail_imap_app_password
+        )
+    )
+
+
+def _outbound_email_live(settings: Settings, workspace_id: str) -> bool:
+    if settings.actions_dry_run:
+        return False
+    if workspace_id != "default":
+        return False
+    return _has_host_outbound_email(settings)
+
+
+def _record_gmail_error(
+    repo_store: EventRepository,
+    ws_id: str,
+    from_db: bool,
+    exc: Exception,
+    app_password: str,
+    *,
+    auth_status_code: int,
+) -> HTTPException:
+    safe_msg = redact_secret(str(exc), app_password)
+    if from_db:
+        repo_store.update_connector_sync_state(
+            ws_id,
+            "gmail",
+            last_status="error",
+            last_error=safe_msg,
+            last_sync_at=None,
+        )
+    if isinstance(exc, (GmailNotConfiguredError, GmailUnsafeHostError)):
+        return HTTPException(status_code=400, detail=safe_msg)
+    if isinstance(exc, GmailAuthError):
+        return HTTPException(status_code=auth_status_code, detail=safe_msg)
+    return HTTPException(status_code=502, detail=safe_msg)
+
+
 def _runtime_settings_snapshot(settings: Settings, triager: Triager) -> RuntimeSettingsResponse:
     return RuntimeSettingsResponse(
         llm_provider=settings.llm_provider,
@@ -205,15 +482,7 @@ def _runtime_settings_snapshot(settings: Settings, triager: Triager) -> RuntimeS
         github_configured=bool(
             settings.github_webhook_secret or (settings.github_token and settings.github_target_repo)
         ),
-        email_configured=bool(
-            settings.resend_api_key
-            or settings.smtp_host
-            or (
-                settings.gmail_auto_send_smtp
-                and settings.gmail_imap_user
-                and settings.gmail_imap_app_password
-            )
-        ),
+        email_configured=_outbound_email_live(settings, "default"),
     )
 
 
@@ -292,6 +561,7 @@ def _resolve_workspace_auth(request: Request) -> str:
         if target_ws != "default" and repo.get_workspace(target_ws) is None:
             raise HTTPException(status_code=404, detail=f"Workspace '{target_ws}' not found")
         request.state.workspace_id = target_ws
+        request.state.sandbox_readonly = False
         return target_ws
 
     if candidate:
@@ -304,6 +574,7 @@ def _resolve_workspace_auth(request: Request) -> str:
                 detail="Forbidden: workspace API key cannot access another workspace",
             )
         request.state.workspace_id = ws.workspace_id
+        request.state.sandbox_readonly = False
         return ws.workspace_id
 
     if requested_ws_hdr and requested_ws_hdr != "default":
@@ -316,6 +587,7 @@ def _resolve_workspace_auth(request: Request) -> str:
         if cur_settings.public_sandbox_readonly:
             if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
                 request.state.workspace_id = "default"
+                request.state.sandbox_readonly = True
                 return "default"
             raise HTTPException(
                 status_code=403,
@@ -327,6 +599,7 @@ def _resolve_workspace_auth(request: Request) -> str:
         raise HTTPException(status_code=401, detail="Unauthorized: valid admin API key required")
 
     request.state.workspace_id = "default"
+    request.state.sandbox_readonly = False
     return "default"
 
 
@@ -497,6 +770,7 @@ def create_app(
         triager_resolver=_resolve_triager_for_workspace,
         gmail_poller=resolved_gmail_poller,
         gmail_auto_sync_interval_seconds=resolved_settings.gmail_auto_sync_interval_seconds,
+        gmail_sync_capable=resolved_settings.gmail_auto_sync_interval_seconds > 0,
     )
     pipeline.on_work_queued = resolved_worker.notify_new_work
 
@@ -540,10 +814,83 @@ def create_app(
     fastapi_app.state.context_enricher = resolved_enricher
     fastapi_app.state.action_dispatcher = resolved_dispatcher
     fastapi_app.state.gmail_poller = resolved_gmail_poller
+    fastapi_app.state.gmail_imap_factory = None
     fastapi_app.state.broadcaster = resolved_broadcaster
     fastapi_app.state.secret_cipher = resolved_cipher
     fastapi_app.state.rate_limiter = resolved_rate_limiter
     fastapi_app.state.runtime_lock = threading.Lock()
+
+    def _build_workspace_gmail_poller(
+        ws_id: str,
+        imap_factory: Any = None,
+    ) -> tuple[GmailImapPoller, bool]:
+        cur_settings: Settings = fastapi_app.state.settings
+        effective_factory = (
+            imap_factory
+            if imap_factory is not None
+            else getattr(fastapi_app.state, "gmail_imap_factory", None)
+        )
+        conn = resolved_repo.get_workspace_connector(ws_id, "gmail")
+        if conn is not None:
+            if not conn.encrypted_secrets:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Save your Gmail address and 16-character App Password in Widget & Connectors first.",
+                )
+            try:
+                secrets_map = resolved_cipher.decrypt_json(conn.encrypted_secrets)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Stored Gmail App Password could not be decrypted; please re-save it.",
+                ) from exc
+            cfg = _safe_json_dict(conn.config_json)
+            user = str(cfg.get("user") or "").strip()
+            app_pw = re.sub(r"\s+", "", str(secrets_map.get("app_password") or ""))
+            if not user or not app_pw:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Save your Gmail address and 16-character App Password in Widget & Connectors first.",
+                )
+            poller = GmailImapPoller(
+                pipeline=pipeline,
+                imap_host=str(cfg.get("imap_host") or "imap.gmail.com"),
+                imap_port=int(cfg.get("imap_port") or 993),
+                user=user,
+                app_password=app_pw,
+                folder=str(cfg.get("folder") or "INBOX"),
+                default_limit=int(cfg.get("default_limit") or 10),
+                unread_only=bool(cfg.get("unread_only", True)),
+                async_mode=cur_settings.async_intake_enabled,
+                allow_private_hosts=cur_settings.allow_private_webhooks,
+                imap_factory=effective_factory,
+                workspace_id=ws_id,
+            )
+            return poller, True
+
+        if ws_id == "default":
+            legacy_poller: GmailImapPoller | None = getattr(
+                fastapi_app.state, "gmail_poller", None
+            )
+            if legacy_poller is not None and effective_factory is None:
+                return legacy_poller, False
+            return (
+                GmailImapPoller.from_settings(
+                    pipeline=pipeline,
+                    settings=cur_settings,
+                    imap_factory=effective_factory,
+                    workspace_id="default",
+                ),
+                False,
+            )
+
+        raise HTTPException(
+            status_code=400,
+            detail="Save your Gmail address and 16-character App Password in Widget & Connectors first.",
+        )
+
+    if worker is None:
+        resolved_worker.workspace_gmail_poller_builder = _build_workspace_gmail_poller
 
     @fastapi_app.exception_handler(RequestValidationError)
     async def safe_validation_exception_handler(
@@ -584,6 +931,26 @@ def create_app(
 
     def _pipeline(request: Request) -> TriagePipeline:
         return request.app.state.pipeline
+
+    def _ingest_for_workspace(
+        request: Request,
+        response: Response | None,
+        intake: IntakeEventRequest,
+        *,
+        workspace_id: str,
+        force_reprocess: bool = False,
+        sync: bool = False,
+    ) -> IntakeResponse:
+        use_async = request.app.state.settings.async_intake_enabled and not sync
+        result = _pipeline(request).ingest_event(
+            intake,
+            force_reprocess=force_reprocess,
+            async_mode=use_async,
+            workspace_id=workspace_id,
+        )
+        if response is not None and result.outcome == "queued":
+            response.status_code = status.HTTP_202_ACCEPTED
+        return result
 
     @fastapi_app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def serve_landing() -> HTMLResponse:
@@ -708,6 +1075,7 @@ def create_app(
             "status": overall_status,
             "app": cur.app_name,
             "provider": request.app.state.triager.provider_name,
+            "actions_dry_run": cur.actions_dry_run,
             "worker": request.app.state.worker.status_snapshot().model_dump(),
             "database": db_health,
             "connectors": {
@@ -715,15 +1083,7 @@ def create_app(
                 "github": bool(
                     cur.github_webhook_secret or (cur.github_token and cur.github_target_repo)
                 ),
-                "email": bool(
-                    cur.resend_api_key
-                    or cur.smtp_host
-                    or (
-                        cur.gmail_auto_send_smtp
-                        and cur.gmail_imap_user
-                        and cur.gmail_imap_app_password
-                    )
-                ),
+                "email": _outbound_email_live(cur, "default"),
             },
         }
 
@@ -820,15 +1180,142 @@ def create_app(
     ) -> IntakeResponse:
         if request.app.state.repo.get_workspace(workspace_id) is None:
             raise HTTPException(status_code=404, detail=f"Workspace '{workspace_id}' not found")
-        use_async = request.app.state.settings.async_intake_enabled and not sync
-        result = _pipeline(request).ingest_event(
+        return _ingest_for_workspace(
+            request,
+            response,
             payload,
-            force_reprocess=force_reprocess,
-            async_mode=use_async,
             workspace_id=workspace_id,
+            force_reprocess=force_reprocess,
+            sync=sync,
         )
-        if result.outcome == "queued":
-            response.status_code = status.HTTP_202_ACCEPTED
+
+    @fastapi_app.post(
+        "/w/{workspace_id}/webhooks/github",
+        response_model=IntakeResponse | AdapterIgnoredResponse,
+        dependencies=[Depends(_rate_limit_intake)],
+    )
+    async def workspace_github_webhook(
+        workspace_id: WorkspaceIdParam,
+        request: Request,
+        response: Response,
+        force_reprocess: bool = Query(
+            default=False,
+            description="Bypass deduplication and re-run triage on an existing event.",
+        ),
+        sync: bool = Query(
+            default=False,
+            description="Execute triage synchronously inline and return 200 OK.",
+        ),
+    ) -> IntakeResponse | AdapterIgnoredResponse:
+        repo_store: EventRepository = request.app.state.repo
+        if repo_store.get_workspace(workspace_id) is None:
+            raise HTTPException(status_code=404, detail=f"Workspace '{workspace_id}' not found")
+
+        conn = repo_store.get_workspace_connector(workspace_id, "github")
+        if conn is None or not conn.enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="GitHub webhook connector is not enabled or configured for this workspace.",
+            )
+
+        if not conn.encrypted_secrets:
+            raise HTTPException(
+                status_code=400,
+                detail="GitHub webhook secret is not configured for this workspace.",
+            )
+        try:
+            secrets_map = request.app.state.secret_cipher.decrypt_json(conn.encrypted_secrets)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Stored GitHub webhook secret could not be decrypted; please reconfigure it.",
+            ) from exc
+
+        secret = str(secrets_map.get("webhook_secret") or "").strip()
+        if not secret:
+            raise HTTPException(
+                status_code=400,
+                detail="GitHub webhook secret is not configured for this workspace.",
+            )
+
+        raw_body = await request.body()
+        verify_github_signature(
+            secret=secret,
+            raw_body=raw_body,
+            signature_header=request.headers.get("X-Hub-Signature-256", ""),
+        )
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(
+                status_code=422,
+                detail="GitHub webhook payload must be a JSON object",
+            )
+
+        event_type = request.headers.get("X-GitHub-Event", "").strip()
+        if event_type.lower() == "ping":
+            repo_store.update_connector_sync_state(
+                workspace_id,
+                "github",
+                last_status="connected",
+                last_error="",
+                last_sync_at=utc_now_iso(),
+            )
+            return AdapterIgnoredResponse(
+                ignored=True,
+                source="github_issue",
+                event_type="ping",
+                reason="GitHub webhook ping verified",
+            )
+
+        cfg = _safe_json_dict(conn.config_json)
+        repo_filter = str(cfg.get("repo_filter") or "").strip()
+        if repo_filter:
+            repo_obj = payload.get("repository")
+            payload_repo = (
+                str(repo_obj.get("full_name") or "").strip() if isinstance(repo_obj, dict) else ""
+            )
+            if payload_repo.lower() != repo_filter.lower():
+                return AdapterIgnoredResponse(
+                    ignored=True,
+                    source="github_issue",
+                    event_type=event_type.lower() or "unknown",
+                    reason="Repository did not match workspace filter",
+                )
+
+        try:
+            normalized = parse_github_webhook(event_type, payload)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+
+        if isinstance(normalized, AdapterIgnoredResponse):
+            repo_store.update_connector_sync_state(
+                workspace_id,
+                "github",
+                last_status="connected",
+                last_error="",
+                last_sync_at=utc_now_iso(),
+            )
+            return normalized
+
+        result = _ingest_for_workspace(
+            request,
+            response,
+            normalized,
+            workspace_id=workspace_id,
+            force_reprocess=force_reprocess,
+            sync=sync,
+        )
+        repo_store.update_connector_sync_state(
+            workspace_id,
+            "github",
+            last_status="connected",
+            last_error="",
+            last_sync_at=utc_now_iso(),
+        )
         return result
 
     @fastapi_app.options("/webhooks/intake", include_in_schema=False)
@@ -861,16 +1348,14 @@ def create_app(
             description="Execute triage synchronously inline and return 200 OK.",
         ),
     ) -> IntakeResponse:
-        use_async = request.app.state.settings.async_intake_enabled and not sync
-        result = _pipeline(request).ingest_event(
+        return _ingest_for_workspace(
+            request,
+            response,
             payload,
-            force_reprocess=force_reprocess,
-            async_mode=use_async,
             workspace_id="default",
+            force_reprocess=force_reprocess,
+            sync=sync,
         )
-        if result.outcome == "queued":
-            response.status_code = status.HTTP_202_ACCEPTED
-        return result
 
     @fastapi_app.post(
         "/webhooks/github",
@@ -914,16 +1399,14 @@ def create_app(
         if isinstance(normalized, AdapterIgnoredResponse):
             return normalized
 
-        use_async = request.app.state.settings.async_intake_enabled and not sync
-        result = _pipeline(request).ingest_event(
+        return _ingest_for_workspace(
+            request,
+            response,
             normalized,
-            force_reprocess=force_reprocess,
-            async_mode=use_async,
             workspace_id="default",
+            force_reprocess=force_reprocess,
+            sync=sync,
         )
-        if result.outcome == "queued":
-            response.status_code = status.HTTP_202_ACCEPTED
-        return result
 
     @fastapi_app.post(
         "/webhooks/email",
@@ -948,16 +1431,14 @@ def create_app(
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
 
-        use_async = request.app.state.settings.async_intake_enabled and not sync
-        result = _pipeline(request).ingest_event(
+        return _ingest_for_workspace(
+            request,
+            response,
             normalized,
-            force_reprocess=force_reprocess,
-            async_mode=use_async,
             workspace_id="default",
+            force_reprocess=force_reprocess,
+            sync=sync,
         )
-        if result.outcome == "queued":
-            response.status_code = status.HTTP_202_ACCEPTED
-        return result
 
     @fastapi_app.get(
         "/events",
@@ -969,6 +1450,7 @@ def create_app(
         event_status: EventStatus | None = Query(default=None, alias="status"),
         intent: IntentType | None = Query(default=None),
         search: str | None = Query(default=None, max_length=200),
+        include_processing: bool = Query(default=False),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> EventListResponse:
@@ -979,6 +1461,7 @@ def create_app(
             limit=limit,
             offset=offset,
             workspace_id=_ws(request),
+            include_processing=include_processing,
         )
         return EventListResponse(items=items, total=total, limit=limit, offset=offset)
 
@@ -1505,11 +1988,47 @@ def create_app(
         )
 
     @fastapi_app.post(
+        "/connectors/gmail/test",
+        response_model=GmailTestResponse,
+        dependencies=[Depends(_resolve_workspace_auth)],
+    )
+    async def test_gmail_connector(request: Request) -> GmailTestResponse:
+        ws_id = _ws(request)
+        poller, from_db = _build_workspace_gmail_poller(ws_id)
+        request.app.state.worker.reset_gmail_backoff(ws_id)
+        repo_store: EventRepository = request.app.state.repo
+        try:
+            result = await asyncio.to_thread(poller.test_connection)
+            if from_db:
+                repo_store.update_connector_sync_state(
+                    ws_id,
+                    "gmail",
+                    last_status="connected",
+                    last_error="",
+                    last_sync_at=utc_now_iso(),
+                )
+            return result
+        except (
+            GmailNotConfiguredError,
+            GmailUnsafeHostError,
+            GmailAuthError,
+            GmailSyncError,
+        ) as exc:
+            raise _record_gmail_error(
+                repo_store,
+                ws_id,
+                from_db,
+                exc,
+                poller.app_password,
+                auth_status_code=400,
+            ) from exc
+
+    @fastapi_app.post(
         "/connectors/gmail/sync",
         response_model=GmailSyncSummary,
         dependencies=[Depends(_resolve_workspace_auth)],
     )
-    def sync_gmail_inbox(
+    async def sync_gmail_inbox(
         request: Request,
         limit: int | None = Query(default=None, ge=1, le=100),
         sync: bool = Query(
@@ -1517,26 +2036,357 @@ def create_app(
             description="Run inline triage instead of queueing asynchronously.",
         ),
     ) -> GmailSyncSummary:
-        if _ws(request) != "default":
-            raise HTTPException(
-                status_code=403,
-                detail="Forbidden: host Gmail connector is restricted to the default workspace",
-            )
-        poller: GmailImapPoller | None = request.app.state.gmail_poller
-        if poller is None:
-            poller = GmailImapPoller.from_settings(
-                pipeline=_pipeline(request),
-                settings=request.app.state.settings,
-            )
+        ws_id = _ws(request)
+        poller, from_db = _build_workspace_gmail_poller(ws_id)
+        request.app.state.worker.reset_gmail_backoff(ws_id)
+        repo_store: EventRepository = request.app.state.repo
         try:
             async_override = False if sync else None
-            return poller.sync_once(limit=limit, async_mode=async_override)
-        except (GmailNotConfiguredError, GmailUnsafeHostError) as exc:
+            summary = await asyncio.to_thread(
+                poller.sync_once,
+                limit=limit,
+                async_mode=async_override,
+            )
+            if from_db:
+                repo_store.update_connector_sync_state(
+                    ws_id,
+                    "gmail",
+                    last_status="connected",
+                    last_error="",
+                    last_sync_at=utc_now_iso(),
+                )
+            return summary
+        except (
+            GmailNotConfiguredError,
+            GmailUnsafeHostError,
+            GmailAuthError,
+            GmailSyncError,
+        ) as exc:
+            raise _record_gmail_error(
+                repo_store,
+                ws_id,
+                from_db,
+                exc,
+                poller.app_password,
+                auth_status_code=401,
+            ) from exc
+
+    @fastapi_app.get(
+        "/connectors",
+        response_model=ConnectorsListResponse,
+        dependencies=[Depends(_resolve_workspace_auth)],
+    )
+    def list_workspace_connectors(request: Request) -> ConnectorsListResponse:
+        ws_id = _ws(request)
+        rows = {
+            rec.connector_type: rec
+            for rec in request.app.state.repo.list_workspace_connectors(ws_id)
+        }
+        host_settings: Settings = request.app.state.settings
+        cipher: SecretCipher = request.app.state.secret_cipher
+        ordered_types: tuple[ConnectorType, ...] = ("forms", "github", "gmail")
+        items = [
+            _build_connector_status_item(
+                ws_id=ws_id,
+                connector_type=ctype,
+                rec=rows.get(ctype),
+                host_settings=host_settings,
+                cipher=cipher,
+            )
+            for ctype in ordered_types
+        ]
+        return ConnectorsListResponse(
+            workspace_id=ws_id,
+            sandbox_readonly=bool(getattr(request.state, "sandbox_readonly", False)),
+            actions_dry_run=host_settings.actions_dry_run,
+            outbound_email_live=_outbound_email_live(host_settings, ws_id),
+            items=items,
+        )
+
+    @fastapi_app.put(
+        "/connectors/github",
+        response_model=ConnectorStatusItem,
+        dependencies=[Depends(_resolve_workspace_auth)],
+    )
+    def update_github_connector(
+        payload: GitHubConnectorUpdateRequest,
+        request: Request,
+    ) -> ConnectorStatusItem:
+        ws_id = _ws(request)
+        repo: EventRepository = request.app.state.repo
+        cipher: SecretCipher = request.app.state.secret_cipher
+        host_settings: Settings = request.app.state.settings
+
+        existing = repo.get_workspace_connector(ws_id, "github")
+        existing_cfg = _safe_json_dict(existing.config_json) if existing else {}
+        next_repo_filter = (
+            payload.repo_filter
+            if "repo_filter" in payload.model_fields_set
+            else str(existing_cfg.get("repo_filter") or "")
+        )
+
+        entered_secret = (payload.webhook_secret or "").strip()
+        final_secret = _resolve_connector_secret(
+            entered_secret=entered_secret,
+            clear_secret=payload.clear_webhook_secret,
+            existing=existing,
+            cipher=cipher,
+            secret_key="webhook_secret",
+        )
+
+        encrypted_secrets = (
+            cipher.encrypt_json({"webhook_secret": final_secret}) if final_secret else ""
+        )
+        config_json = json.dumps(
+            {"repo_filter": next_repo_filter},
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+        if payload.enabled and final_secret:
+            next_status = "configured"
+        elif not payload.enabled:
+            next_status = "disabled"
+        else:
+            next_status = "unconfigured"
+
+        saved = repo.upsert_workspace_connector(
+            workspace_id=ws_id,
+            connector_type="github",
+            enabled=payload.enabled,
+            config_json=config_json,
+            encrypted_secrets=encrypted_secrets,
+            last_status=next_status,
+            last_error="",
+        )
+        return _build_connector_status_item(ws_id, "github", saved, host_settings, cipher)
+
+    @fastapi_app.post(
+        "/connectors/github/test",
+        response_model=GitHubTestResponse,
+        dependencies=[Depends(_resolve_workspace_auth)],
+    )
+    def send_signed_github_test(request: Request) -> GitHubTestResponse:
+        ws_id = _ws(request)
+        repo_store: EventRepository = request.app.state.repo
+        conn = repo_store.get_workspace_connector(ws_id, "github")
+        if conn is None or not conn.encrypted_secrets:
+            raise HTTPException(
+                status_code=400,
+                detail="Save a GitHub webhook secret first before sending a test issue.",
+            )
+
+        try:
+            secrets_map = request.app.state.secret_cipher.decrypt_json(conn.encrypted_secrets)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Stored GitHub webhook secret could not be decrypted; save a new secret first.",
+            ) from exc
+
+        webhook_secret = str(secrets_map.get("webhook_secret") or "").strip()
+        if not webhook_secret:
+            raise HTTPException(
+                status_code=400,
+                detail="Save a GitHub webhook secret first before sending a test issue.",
+            )
+
+        cfg = _safe_json_dict(conn.config_json)
+        target_repo = str(cfg.get("repo_filter") or "").strip() or "acme/siftpane-demo"
+        issue_number = int(f"{int(time.time()) % 100000}{secrets.randbelow(900) + 100}")
+        sample_payload: dict[str, Any] = {
+            "action": "opened",
+            "repository": {"full_name": target_repo},
+            "issue": {
+                "number": issue_number,
+                "title": f"[Test #{issue_number}] Checkout webhook returning HTTP 502 timeouts",
+                "body": (
+                    "Automated SiftPane signed GitHub test issue: customers are reporting intermittent "
+                    "HTTP 502 errors and latency spikes in production webhook deliveries."
+                ),
+                "user": {"login": "siftpane-bot"},
+                "labels": [{"name": "bug"}, {"name": "urgent"}],
+                "html_url": f"https://github.com/{target_repo}/issues/{issue_number}",
+            },
+        }
+        raw_bytes = json.dumps(sample_payload, separators=(",", ":")).encode("utf-8")
+        signature = "sha256=" + hmac.new(
+            webhook_secret.encode("utf-8"),
+            raw_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+
+        verify_github_signature(webhook_secret, raw_bytes, signature)
+        parsed_payload = json.loads(raw_bytes.decode("utf-8"))
+        normalized = parse_github_webhook("issues", parsed_payload)
+        if isinstance(normalized, AdapterIgnoredResponse):
+            raise HTTPException(status_code=500, detail="Unexpected ignored sample test issue")
+
+        result = _ingest_for_workspace(
+            request,
+            None,
+            normalized,
+            workspace_id=ws_id,
+            sync=True,
+        )
+        repo_store.update_connector_sync_state(
+            ws_id,
+            "github",
+            last_status="connected",
+            last_error="",
+            last_sync_at=utc_now_iso(),
+        )
+        return GitHubTestResponse(
+            ok=True,
+            signature_verified=True,
+            event_id=result.event_id,
+            status=result.status,
+            repo=target_repo,
+        )
+
+    @fastapi_app.put(
+        "/connectors/gmail",
+        response_model=ConnectorStatusItem,
+        dependencies=[Depends(_resolve_workspace_auth)],
+    )
+    def update_gmail_connector(
+        payload: GmailConnectorUpdateRequest,
+        request: Request,
+    ) -> ConnectorStatusItem:
+        ws_id = _ws(request)
+        repo: EventRepository = request.app.state.repo
+        cipher: SecretCipher = request.app.state.secret_cipher
+        host_settings: Settings = request.app.state.settings
+
+        existing = repo.get_workspace_connector(ws_id, "gmail")
+        existing_cfg = _safe_json_dict(existing.config_json) if existing else {}
+
+        next_user = (
+            payload.user
+            if "user" in payload.model_fields_set
+            else str(existing_cfg.get("user") or "")
+        )
+        next_host = (
+            payload.imap_host
+            if "imap_host" in payload.model_fields_set
+            else str(existing_cfg.get("imap_host") or "imap.gmail.com")
+        )
+        next_port = (
+            payload.imap_port
+            if "imap_port" in payload.model_fields_set
+            else int(existing_cfg.get("imap_port") or 993)
+        )
+        next_folder = (
+            payload.folder
+            if "folder" in payload.model_fields_set
+            else str(existing_cfg.get("folder") or "INBOX")
+        )
+        next_unread = (
+            payload.unread_only
+            if "unread_only" in payload.model_fields_set
+            else bool(existing_cfg.get("unread_only", True))
+        )
+        next_limit = (
+            payload.default_limit
+            if "default_limit" in payload.model_fields_set
+            else int(existing_cfg.get("default_limit") or 10)
+        )
+
+        # Validate IMAP host against SSRF / loopback / metadata addresses
+        normalized_host_check = next_host.strip().strip("[]")
+        try:
+            clean_host, clean_port = _validate_imap_host(
+                normalized_host_check,
+                next_port,
+                allow_private=host_settings.allow_private_webhooks,
+            )
+        except GmailUnsafeHostError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except GmailAuthError as exc:
-            raise HTTPException(status_code=401, detail=str(exc)) from exc
-        except GmailSyncError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        if (
+            not host_settings.allow_private_webhooks
+            and clean_host.lower().rstrip(".") in _BLOCKED_LLM_HOSTNAMES
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Blocked private/local IMAP host: {clean_host!r}",
+            )
+
+        if payload.enabled and not _EMAIL_LIKE_RE.match(next_user):
+            raise HTTPException(
+                status_code=400,
+                detail="Valid Gmail address is required when the Gmail connector is enabled.",
+            )
+
+        entered_pw = re.sub(r"\s+", "", payload.app_password) if payload.app_password else ""
+        final_pw = _resolve_connector_secret(
+            entered_secret=entered_pw,
+            clear_secret=payload.clear_app_password,
+            existing=existing,
+            cipher=cipher,
+            secret_key="app_password",
+        )
+
+        encrypted_secrets = (
+            cipher.encrypt_json({"app_password": final_pw}) if final_pw else ""
+        )
+        config_json = json.dumps(
+            {
+                "user": next_user,
+                "imap_host": clean_host,
+                "imap_port": clean_port,
+                "folder": next_folder,
+                "unread_only": next_unread,
+                "default_limit": next_limit,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+        if payload.enabled and next_user and final_pw:
+            next_status = "configured"
+        elif not payload.enabled:
+            next_status = "disabled"
+        else:
+            next_status = "unconfigured"
+
+        saved = repo.upsert_workspace_connector(
+            workspace_id=ws_id,
+            connector_type="gmail",
+            enabled=payload.enabled,
+            config_json=config_json,
+            encrypted_secrets=encrypted_secrets,
+            last_status=next_status,
+            last_error="",
+        )
+        request.app.state.worker.reset_gmail_backoff(ws_id)
+        request.app.state.worker.notify_gmail_config_changed(True if payload.enabled else None)
+        return _build_connector_status_item(ws_id, "gmail", saved, host_settings, cipher)
+
+    @fastapi_app.delete(
+        "/connectors/{connector_type}",
+        response_model=ConnectorDeleteResponse,
+        dependencies=[Depends(_resolve_workspace_auth)],
+    )
+    def delete_workspace_connector(
+        connector_type: str,
+        request: Request,
+    ) -> ConnectorDeleteResponse:
+        cleaned = connector_type.strip().lower()
+        if cleaned not in {"github", "gmail"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported connector type '{connector_type}'; expected 'github' or 'gmail'.",
+            )
+        ws_id = _ws(request)
+        deleted = request.app.state.repo.delete_workspace_connector(ws_id, cleaned)
+        if cleaned == "gmail":
+            request.app.state.worker.reset_gmail_backoff(ws_id)
+            request.app.state.worker.notify_gmail_config_changed(None)
+        return ConnectorDeleteResponse(
+            deleted=deleted,
+            connector_type=cleaned,  # type: ignore[arg-type]
+        )
 
     @fastapi_app.get(
         "/metrics",

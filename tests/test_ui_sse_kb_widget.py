@@ -63,7 +63,7 @@ def test_static_ui_assets_widget_csp_and_scoped_cors(tmp_path: Path) -> None:
         assert css_res.status_code == 200
         assert "text/css" in css_res.headers["content-type"]
         assert "--sidebar-bg: #f7f8fa" in css_res.text
-        assert "--cta: #1b4332" in css_res.text
+        assert "--cta: #2563eb" in css_res.text
         assert '[data-theme="dark"]' in css_res.text
 
         js_res = client.get("/ui/app.js")
@@ -78,7 +78,7 @@ def test_static_ui_assets_widget_csp_and_scoped_cors(tmp_path: Path) -> None:
         assert widget_res.headers["access-control-allow-origin"] == "*"
         assert "attachShadow" in widget_res.text
         assert "siftpane-widget-host" in widget_res.text
-        assert "#1B4332" in widget_res.text
+        assert "#2563eb" in widget_res.text
 
         demo_res = client.get("/widget/demo")
         assert demo_res.status_code == 200

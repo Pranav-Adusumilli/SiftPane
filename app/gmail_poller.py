@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from app.adapters import _html_to_plain, strip_quoted_reply_chains
 from app.config import Settings
-from app.models import GmailSyncSummary, IntakeEventRequest
+from app.models import GmailSyncSummary, GmailTestResponse, IntakeEventRequest
 from app.pipeline import TriagePipeline
 
 logger = logging.getLogger("triagepulse.gmail_poller")
@@ -23,6 +23,7 @@ logger = logging.getLogger("triagepulse.gmail_poller")
 _CONTROL_CHAR_RE = re.compile(r"[\r\n\x00]")
 _HOST_CONTROL_RE = re.compile(r"[\s\r\n\x00/\\]")
 _EMAIL_LIKE_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_BLOCKED_IMAP_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "metadata", "metadata.google.internal"})
 _MAX_IMPORTED_BODY_CHARS = 19_500
 
 
@@ -69,10 +70,14 @@ def _validate_imap_host(
 
     if not allow_private:
         lower_host = cleaned_host.lower().rstrip(".")
-        if lower_host == "localhost" or lower_host.endswith((".local", ".localhost", ".internal")):
+        if (
+            lower_host in _BLOCKED_IMAP_HOSTNAMES
+            or lower_host.endswith((".local", ".localhost", ".internal"))
+        ):
             raise GmailUnsafeHostError(f"Blocked private/local IMAP host: {cleaned_host!r}")
+        stripped_ip = lower_host.strip("[]")
         try:
-            ip_obj = ipaddress.ip_address(lower_host)
+            ip_obj = ipaddress.ip_address(stripped_ip)
         except ValueError:
             ip_obj = None
         if ip_obj is not None and (
@@ -242,6 +247,7 @@ class GmailImapPoller:
         timeout_seconds: float = 15.0,
         allow_private_hosts: bool = False,
         imap_factory: Callable[[str, int], Any] | None = None,
+        workspace_id: str = "default",
     ) -> None:
         self.pipeline = pipeline
         self.imap_host = imap_host.strip() or "imap.gmail.com"
@@ -254,6 +260,7 @@ class GmailImapPoller:
         self.async_mode = bool(async_mode)
         self.timeout_seconds = timeout_seconds
         self.allow_private_hosts = allow_private_hosts
+        self.workspace_id = (workspace_id or "default").strip() or "default"
         self._imap_factory = imap_factory or (
             lambda host, port: imaplib.IMAP4_SSL(host, port, timeout=self.timeout_seconds)
         )
@@ -264,6 +271,7 @@ class GmailImapPoller:
         pipeline: TriagePipeline,
         settings: Settings,
         imap_factory: Callable[[str, int], Any] | None = None,
+        workspace_id: str = "default",
     ) -> GmailImapPoller:
         return cls(
             pipeline=pipeline,
@@ -277,6 +285,7 @@ class GmailImapPoller:
             async_mode=settings.async_intake_enabled,
             allow_private_hosts=settings.allow_private_webhooks,
             imap_factory=imap_factory,
+            workspace_id=workspace_id,
         )
 
     @staticmethod
@@ -288,15 +297,17 @@ class GmailImapPoller:
             return f'"{escaped}"'
         return folder
 
-    def sync_once(
-        self,
-        limit: int | None = None,
-        async_mode: bool | None = None,
-    ) -> GmailSyncSummary:
-        """
-        Connect via SSL in read-only mode, fetch up to `limit` latest messages,
-        and ingest each idempotently into TriagePipeline.
-        """
+    @staticmethod
+    def _parse_id_tokens(search_data: Any) -> list[Any]:
+        raw_ids = search_data[0] if search_data else b""
+        if isinstance(raw_ids, str):
+            return raw_ids.split()
+        if isinstance(raw_ids, (bytes, bytearray)):
+            return bytes(raw_ids).split()
+        return []
+
+    def _connect_and_login_readonly(self) -> tuple[Any, str, int, str]:
+        """Validate config, open SSL IMAP connection, authenticate, and select mailbox read-only."""
         if not self.user or not self.app_password:
             raise GmailNotConfiguredError(
                 "Gmail IMAP is not configured: set GMAIL_IMAP_USER and GMAIL_IMAP_APP_PASSWORD."
@@ -308,36 +319,51 @@ class GmailImapPoller:
             allow_private=self.allow_private_hosts,
         )
         mailbox = self._quote_mailbox(self.folder)
-        effective_limit = max(1, int(limit if limit is not None else self.default_limit))
-        use_async = self.async_mode if async_mode is None else async_mode
 
         try:
             client = self._imap_factory(host, port)
-        except Exception as exc:  # noqa: BLE001
-            msg = redact_secret(f"Failed to connect to IMAP server {host}:{port}: {exc}", self.app_password)
+        except TimeoutError as exc:
+            msg = redact_secret(
+                f"Timed out connecting to IMAP server {host}:{port}. Check host, port, and network access.",
+                self.app_password,
+            )
             raise GmailSyncError(msg) from exc
-
-        fetched = 0
-        queued_or_triaged = 0
-        duplicate_skipped = 0
-        failed = 0
+        except Exception as exc:  # noqa: BLE001
+            msg = redact_secret(
+                f"Failed to connect to IMAP server {host}:{port}: {exc}",
+                self.app_password,
+            )
+            raise GmailSyncError(msg) from exc
 
         try:
             try:
                 login_status, login_data = client.login(self.user, self.app_password)
                 if str(login_status).upper() != "OK":
+                    detail = redact_secret(str(login_data), self.app_password)
                     raise GmailAuthError(
                         redact_secret(
-                            f"Gmail IMAP login failed for {self.user}: {login_data}",
+                            f"Gmail IMAP authentication failed for {self.user}. "
+                            "Confirm Google 2-Step Verification is enabled and use a 16-character "
+                            f"Google App Password ({detail}).",
                             self.app_password,
                         )
                     )
             except GmailAuthError:
                 raise
             except imaplib.IMAP4.error as exc:
+                detail = redact_secret(str(exc), self.app_password)
                 raise GmailAuthError(
                     redact_secret(
-                        f"Gmail IMAP authentication failed for {self.user}: {exc}",
+                        f"Gmail IMAP authentication failed for {self.user}. "
+                        "Confirm Google 2-Step Verification is enabled and use a 16-character "
+                        f"Google App Password ({detail}).",
+                        self.app_password,
+                    )
+                ) from exc
+            except TimeoutError as exc:
+                raise GmailSyncError(
+                    redact_secret(
+                        f"Timed out during Gmail IMAP login to {host}:{port}.",
                         self.app_password,
                     )
                 ) from exc
@@ -355,6 +381,99 @@ class GmailImapPoller:
                             self.app_password,
                         )
                     )
+            except GmailSyncError:
+                raise
+            except TimeoutError as exc:
+                raise GmailSyncError(
+                    redact_secret(
+                        f"Timed out opening IMAP folder {mailbox}.",
+                        self.app_password,
+                    )
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise GmailSyncError(
+                    redact_secret(f"Gmail IMAP folder error: {exc}", self.app_password)
+                ) from exc
+        except Exception:
+            try:
+                client.logout()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+        return client, host, port, mailbox
+
+    def test_connection(self) -> GmailTestResponse:
+        """Test read-only IMAP login and count UNSEEN/ALL messages without modifying flags."""
+        client, host, _port, _mailbox = self._connect_and_login_readonly()
+        try:
+            try:
+                all_status, all_data = client.search(None, "ALL")
+                if str(all_status).upper() != "OK":
+                    raise GmailSyncError(
+                        redact_secret(f"IMAP search failed (ALL): {all_data}", self.app_password)
+                    )
+                unseen_status, unseen_data = client.search(None, "UNSEEN")
+                if str(unseen_status).upper() != "OK":
+                    raise GmailSyncError(
+                        redact_secret(
+                            f"IMAP search failed (UNSEEN): {unseen_data}",
+                            self.app_password,
+                        )
+                    )
+            except GmailSyncError:
+                raise
+            except TimeoutError as exc:
+                raise GmailSyncError(
+                    redact_secret(
+                        f"Timed out counting messages in folder {self.folder}.",
+                        self.app_password,
+                    )
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise GmailSyncError(
+                    redact_secret(f"Gmail IMAP search error: {exc}", self.app_password)
+                ) from exc
+
+            total_count = len(self._parse_id_tokens(all_data))
+            unread_count = len(self._parse_id_tokens(unseen_data))
+            return GmailTestResponse(
+                ok=True,
+                host=host,
+                folder=self.folder,
+                unread_count=unread_count,
+                total_count=total_count,
+                message=(
+                    f"Connected to {host} ({self.folder}): "
+                    f"{unread_count} unread, {total_count} total messages."
+                ),
+            )
+        finally:
+            try:
+                client.logout()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def sync_once(
+        self,
+        limit: int | None = None,
+        async_mode: bool | None = None,
+    ) -> GmailSyncSummary:
+        """
+        Connect via SSL in read-only mode, fetch up to `limit` latest messages,
+        and ingest each idempotently into TriagePipeline.
+        """
+        effective_limit = max(1, int(limit if limit is not None else self.default_limit))
+        use_async = self.async_mode if async_mode is None else async_mode
+        client, _host, _port, _mailbox = self._connect_and_login_readonly()
+
+        fetched = 0
+        queued_or_triaged = 0
+        duplicate_skipped = 0
+        failed = 0
+
+        try:
+            try:
                 criteria = "UNSEEN" if self.unread_only else "ALL"
                 search_status, search_data = client.search(None, criteria)
                 if str(search_status).upper() != "OK":
@@ -371,14 +490,7 @@ class GmailImapPoller:
                     redact_secret(f"Gmail IMAP folder/search error: {exc}", self.app_password)
                 ) from exc
 
-            raw_ids = search_data[0] if search_data else b""
-            if isinstance(raw_ids, str):
-                id_tokens = raw_ids.split()
-            elif isinstance(raw_ids, (bytes, bytearray)):
-                id_tokens = bytes(raw_ids).split()
-            else:
-                id_tokens = []
-
+            id_tokens = self._parse_id_tokens(search_data)
             if not id_tokens:
                 return GmailSyncSummary(
                     fetched=0,
@@ -402,7 +514,11 @@ class GmailImapPoller:
                         continue
 
                     intake = parse_raw_email_bytes(raw_email, folder=self.folder)
-                    res = self.pipeline.ingest_event(intake, async_mode=use_async)
+                    res = self.pipeline.ingest_event(
+                        intake,
+                        async_mode=use_async,
+                        workspace_id=self.workspace_id,
+                    )
                     if res.outcome == "duplicate_skipped":
                         duplicate_skipped += 1
                     elif res.outcome == "failed":

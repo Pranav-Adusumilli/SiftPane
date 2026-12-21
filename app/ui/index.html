@@ -238,7 +238,7 @@
               <div class="card">
                 <div class="card-head">
                   <h2 class="card-title">Files</h2>
-                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);" id="kbFileCount">0</span>
+                  <span class="card-meta-mono" id="kbFileCount">0</span>
                 </div>
                 <div class="card-body">
                   <div class="kb-list" id="kbFileList"></div>
@@ -267,49 +267,220 @@
             <div class="page-head">
               <div>
                 <h1>Widget &amp; Connectors</h1>
-                <p>Embed the Shadow DOM contact widget on any site, inspect live connector status, or simulate webhooks.</p>
+                <p>Connect your website forms, GitHub repositories, and email channels directly to the active workspace.</p>
               </div>
               <button type="button" id="widgetCopyBtn">Copy Embed Snippet</button>
+            </div>
+
+            <div class="alert-banner warn" id="connectorsSandboxNote" hidden>
+              <strong>Public Sandbox (Read-Only):</strong> GitHub and Gmail connector mutations are disabled here.
+              <button type="button" class="inline-link-btn" id="connCreateWsBtn">Create Private Workspace</button>
+              to connect your own repository, webhook secret, or Gmail inbox.
             </div>
 
             <div class="grid-2">
               <div>
                 <div class="card">
                   <div class="card-head">
-                    <h2 class="card-title">Embed Contact Widget</h2>
-                    <span class="badge badge-neutral">1-Line Drop-In</span>
-                  </div>
-                  <div class="card-body">
-                    <div class="code-block" id="widgetEmbedCode">&lt;script src="http://127.0.0.1:8000/widget.js" data-endpoint="http://127.0.0.1:8000/webhooks/intake"&gt;&lt;/script&gt;</div>
-                  </div>
-                </div>
-
-                <div class="card">
-                  <div class="card-head">
                     <h2 class="card-title">Inbound &amp; Outbound Connectors</h2>
+                    <span class="badge badge-neutral">Live Status</span>
                   </div>
                   <div class="card-body">
                     <div class="connector-row">
                       <div>
+                        <strong>Forms &amp; Embed Widget</strong>
+                        <div class="connector-desc">Website forms &amp; Shadow DOM contact widget</div>
+                      </div>
+                      <span class="connector-status"><span class="dot dot-green" id="connDotForms"></span><span id="connTextForms">Connected</span></span>
+                    </div>
+                    <div class="connector-row">
+                      <div>
+                        <strong>GitHub Issues</strong>
+                        <div class="connector-desc">Per-workspace HMAC webhook &amp; escalation</div>
+                      </div>
+                      <span class="connector-status"><span class="dot dot-gray" id="connDotGithub"></span><span id="connTextGithub">Unconfigured</span></span>
+                    </div>
+                    <div class="connector-row">
+                      <div>
                         <strong>Gmail IMAP</strong>
-                        <div style="font-size:11.5px;color:var(--ink-secondary);">Read-only SSL inbox polling</div>
+                        <div class="connector-desc">Read-only SSL inbox polling</div>
                       </div>
                       <span class="connector-status"><span class="dot dot-gray" id="connDotGmail"></span><span id="connTextGmail">Unconfigured</span></span>
                     </div>
                     <div class="connector-row">
                       <div>
-                        <strong>GitHub Issues</strong>
-                        <div style="font-size:11.5px;color:var(--ink-secondary);">HMAC webhooks &amp; P0 escalation</div>
-                      </div>
-                      <span class="connector-status"><span class="dot dot-gray" id="connDotGithub"></span><span id="connTextGithub">Dry Run</span></span>
-                    </div>
-                    <div class="connector-row">
-                      <div>
                         <strong>Outbound Email (Resend / SMTP)</strong>
-                        <div style="font-size:11.5px;color:var(--ink-secondary);">Approval-gated customer replies</div>
+                        <div class="connector-desc">Approval-gated customer replies</div>
                       </div>
-                      <span class="connector-status"><span class="dot dot-gray" id="connDotEmail"></span><span id="connTextEmail">Dry Run</span></span>
+                      <span class="connector-status"><span class="dot dot-amber" id="connDotEmail"></span><span id="connTextEmail">Dry Run (Safe Mode)</span></span>
                     </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Forms &amp; Widget Snippets</h2>
+                    <span class="badge badge-neutral">Workspace Scoped</span>
+                  </div>
+                  <div class="card-body">
+                    <div class="seg-tabs" id="formsTabBar" role="tablist" aria-label="Forms integration options">
+                      <button type="button" class="seg-tab active" data-forms-tab="widget">Embed Widget</button>
+                      <button type="button" class="seg-tab" data-forms-tab="html">HTML Form</button>
+                      <button type="button" class="seg-tab" data-forms-tab="webhook">Webhook / Google Forms</button>
+                    </div>
+                    <pre class="code-block-pre" id="widgetEmbedCode"></pre>
+                    <div class="card-action-row">
+                      <button type="button" class="btn-sm" id="formsCopySnippetBtn">Copy Snippet</button>
+                      <button type="button" class="btn-cta btn-sm" id="formsSendTestBtn">Send Test Form Inquiry</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">GitHub Issues Connector</h2>
+                    <span class="conn-status-pill" id="ghStatusPill">
+                      <span class="dot dot-gray" id="ghCardDot"></span>
+                      <span id="ghCardStatusText">Unconfigured</span>
+                    </span>
+                  </div>
+                  <div class="card-body">
+                    <form id="githubConnectorForm">
+                      <div class="meta-line">
+                        Last sync: <span class="mono" id="ghLastSyncText">Never</span>
+                      </div>
+                      <div class="alert-banner mt-10 mb-10" id="ghErrorBanner" hidden></div>
+
+                      <div class="field">
+                        <label for="ghWebhookUrlInput">Workspace Webhook URL</label>
+                        <div class="input-with-btn">
+                          <input id="ghWebhookUrlInput" class="mono" readonly />
+                          <button type="button" class="btn-sm" id="ghCopyWebhookBtn">Copy URL</button>
+                        </div>
+                      </div>
+                      <p class="helper-hint mt-10">Quick local test: 1) Check Enable &rarr; 2) Click Generate &rarr; 3) Save &rarr; 4) Send Signed Test Issue. For live GitHub repos, paste this URL &amp; secret into Repo Settings &rarr; Webhooks after deploying.</p>
+
+                      <label class="check-inline mt-12">
+                        <input type="checkbox" id="ghEnabledInput" />
+                        <span>Enable incoming GitHub webhook triage</span>
+                      </label>
+
+                      <div class="field mt-12">
+                        <div class="field-label-row">
+                          <label for="ghSecretInput">Webhook Secret</label>
+                          <span class="field-hint" id="ghSecretHint">Not configured</span>
+                        </div>
+                        <div class="input-with-btn">
+                          <input id="ghSecretInput" type="password" autocomplete="new-password" placeholder="Enter HMAC secret (leave blank to keep saved)" />
+                          <button type="button" class="btn-sm" id="ghGenerateSecretBtn">Generate</button>
+                        </div>
+                        <label class="check-inline mt-10">
+                          <input type="checkbox" id="ghClearSecretInput" />
+                          <span>Clear saved webhook secret</span>
+                        </label>
+                      </div>
+
+                      <div class="field mt-12">
+                        <label for="ghRepoFilterInput">Repository Filter (optional)</label>
+                        <input id="ghRepoFilterInput" class="mono" placeholder="owner/repo (e.g. acme/core-api)" />
+                      </div>
+
+                      <div class="card-action-row mt-14">
+                        <div class="card-action-group">
+                          <button type="submit" class="btn-cta btn-sm" id="ghSaveBtn">Save GitHub Settings</button>
+                          <button type="button" class="btn-sm" id="ghTestBtn">Send Signed Test Issue</button>
+                        </div>
+                        <button type="button" class="btn-outline-danger btn-sm" id="ghResetBtn">Reset</button>
+                      </div>
+                    </form>
+                    <div class="alert-banner mt-12 mb-0" id="ghTestResultBanner" hidden></div>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Live Preview</h2>
+                    <span class="card-meta-mono" id="widgetPreviewPathLabel">/widget/demo</span>
+                  </div>
+                  <div class="card-body">
+                    <iframe class="widget-preview-frame" src="/widget/demo" title="SiftPane Widget Preview"></iframe>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2 class="card-title">Gmail IMAP Connector</h2>
+                    <span class="conn-status-pill" id="gmStatusPill">
+                      <span class="dot dot-gray" id="gmCardDot"></span>
+                      <span id="gmCardStatusText">Unconfigured</span>
+                    </span>
+                  </div>
+                  <div class="card-body">
+                    <form id="gmailConnectorForm">
+                      <div class="meta-line">
+                        Last sync: <span class="mono" id="gmLastSyncText">Never</span>
+                      </div>
+                      <div class="alert-banner mt-10 mb-10" id="gmErrorBanner" hidden></div>
+
+                      <label class="check-inline">
+                        <input type="checkbox" id="gmEnabledInput" />
+                        <span>Enable Gmail IMAP polling</span>
+                      </label>
+
+                      <div class="field mt-12">
+                        <label for="gmUserInput">Gmail Address</label>
+                        <input id="gmUserInput" type="email" autocomplete="username" placeholder="you@gmail.com" />
+                      </div>
+
+                      <div class="field mt-12">
+                        <div class="field-label-row">
+                          <label for="gmAppPasswordInput">Google App Password (16 characters)</label>
+                          <span class="field-hint" id="gmPasswordHint">Not configured</span>
+                        </div>
+                        <input id="gmAppPasswordInput" type="password" autocomplete="new-password" placeholder="xxxx xxxx xxxx xxxx (leave blank to keep saved)" />
+                        <label class="check-inline mt-10">
+                          <input type="checkbox" id="gmClearPasswordInput" />
+                          <span>Clear saved App Password</span>
+                        </label>
+                        <p class="helper-hint mt-10">Read-only sync (never deletes or marks emails read). Requires Google 2-Step Verification and a 16-character App Password from myaccount.google.com/apppasswords.</p>
+                      </div>
+
+                      <div class="grid-2 grid-2-tight mt-12">
+                        <div class="field">
+                          <label for="gmImapHostInput">IMAP Host</label>
+                          <input id="gmImapHostInput" class="mono" value="imap.gmail.com" placeholder="imap.gmail.com" />
+                        </div>
+                        <div class="field">
+                          <label for="gmImapPortInput">Port</label>
+                          <input id="gmImapPortInput" type="number" min="1" max="65535" value="993" />
+                        </div>
+                        <div class="field">
+                          <label for="gmFolderInput">Folder</label>
+                          <input id="gmFolderInput" class="mono" value="INBOX" placeholder="INBOX" />
+                        </div>
+                        <div class="field">
+                          <label for="gmLimitInput">Fetch Limit</label>
+                          <input id="gmLimitInput" type="number" min="1" max="50" value="10" />
+                        </div>
+                      </div>
+
+                      <label class="check-inline mt-12">
+                        <input type="checkbox" id="gmUnreadOnlyInput" checked />
+                        <span>Unread only (fetch only UNSEEN messages)</span>
+                      </label>
+
+                      <div class="card-action-row mt-14">
+                        <div class="card-action-group">
+                          <button type="submit" class="btn-cta btn-sm" id="gmSaveBtn">Save Gmail Settings</button>
+                          <button type="button" class="btn-sm" id="gmTestBtn">Test Connection</button>
+                          <button type="button" class="btn-sm" id="gmSyncBtn">Sync Now</button>
+                        </div>
+                        <button type="button" class="btn-outline-danger btn-sm" id="gmResetBtn">Reset</button>
+                      </div>
+                    </form>
+                    <div class="alert-banner mt-12 mb-0" id="gmTestResultBanner" hidden></div>
                   </div>
                 </div>
 
@@ -319,7 +490,7 @@
                     <button type="button" class="btn-sm" id="duplicateLastBtn" disabled>Re-send Last</button>
                   </div>
                   <div class="card-body">
-                    <div class="filter-pills" style="margin-bottom:12px;">
+                    <div class="filter-pills sim-presets-bar">
                       <button type="button" class="filter-pill" data-preset="project">Sales Lead</button>
                       <button type="button" class="filter-pill" data-preset="bug">Urgent Bug</button>
                       <button type="button" class="filter-pill" data-preset="partnership">Partnership</button>
@@ -328,7 +499,7 @@
                       <button type="button" class="filter-pill" data-preset="email">Inbound Email</button>
                     </div>
                     <form id="simForm">
-                      <div class="grid-2" style="gap:10px;">
+                      <div class="grid-2 grid-2-tight">
                         <div class="field">
                           <label for="fEndpoint">Endpoint</label>
                           <select id="fEndpoint">
@@ -350,34 +521,24 @@
                           <input id="fExternalId" placeholder="lead_1001" />
                         </div>
                       </div>
-                      <div class="field" style="margin-top:10px;">
+                      <div class="field mt-10">
                         <label for="fSubject">Subject</label>
                         <input id="fSubject" placeholder="FastAPI Onboarding MVP" />
                       </div>
-                      <div class="field" style="margin-top:10px;">
+                      <div class="field mt-10">
                         <label for="fBody">Message Body</label>
                         <textarea id="fBody" rows="3" required></textarea>
                       </div>
                       <input type="hidden" id="fSource" value="website_form" />
-                      <div style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                        <div style="display:flex;gap:12px;font-size:12px;">
-                          <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="fSyncMode" /> <span class="mono">sync=true</span></label>
-                          <label style="display:inline-flex;align-items:center;gap:5px;"><input type="checkbox" id="fForceReprocess" /> <span class="mono">force_reprocess=true</span></label>
+                      <div class="form-footer-row">
+                        <div class="check-group">
+                          <label class="check-inline"><input type="checkbox" id="fSyncMode" /> <span class="mono">sync=true</span></label>
+                          <label class="check-inline"><input type="checkbox" id="fForceReprocess" /> <span class="mono">force_reprocess=true</span></label>
                         </div>
                         <button type="submit" class="btn-cta" id="simSubmitBtn">Send Webhook Event</button>
                       </div>
                     </form>
                   </div>
-                </div>
-              </div>
-
-              <div class="card">
-                <div class="card-head">
-                  <h2 class="card-title">Live Preview</h2>
-                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);">/widget/demo</span>
-                </div>
-                <div class="card-body">
-                  <iframe class="widget-preview-frame" src="/widget/demo" title="SiftPane Widget Preview"></iframe>
                 </div>
               </div>
             </div>
@@ -404,7 +565,7 @@
               <div class="card">
                 <div class="card-head">
                   <h2 class="card-title">Volume by Intent</h2>
-                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);">Live SQLite</span>
+                  <span class="card-meta-mono">Live SQLite</span>
                 </div>
                 <div class="card-body">
                   <div class="chart-wrap" id="intentSvgChart"></div>
@@ -414,7 +575,7 @@
               <div class="card">
                 <div class="card-head">
                   <h2 class="card-title">Pipeline Status Distribution</h2>
-                  <span class="mono" style="font-size:11px;color:var(--ink-secondary);">Real-time</span>
+                  <span class="card-meta-mono">Real-time</span>
                 </div>
                 <div class="card-body">
                   <div class="chart-wrap" id="statusSvgChart"></div>
@@ -426,7 +587,7 @@
 
         <!-- View 6: Settings (BYOK) -->
         <section class="page-scroll" id="viewSettings" hidden>
-          <div class="page-wrap" style="max-width:720px;">
+          <div class="page-wrap page-wrap-narrow">
             <div class="page-head">
               <div>
                 <h1>Settings (BYOK)</h1>
@@ -438,11 +599,11 @@
             <div class="card">
               <div class="card-head">
                 <h2 class="card-title">Runtime LLM Configuration</h2>
-                <span class="mono" style="font-size:11.5px;color:var(--ink-secondary);" id="settingsActiveProvider">deterministic_fallback</span>
+                <span class="card-meta-mono" id="settingsActiveProvider">deterministic_fallback</span>
               </div>
               <div class="card-body">
                 <form id="settingsForm">
-                  <div class="grid-2" style="gap:12px;">
+                  <div class="grid-2 grid-2-md">
                     <div class="field">
                       <label for="sProvider">Provider</label>
                       <select id="sProvider">
@@ -467,7 +628,7 @@
                     </div>
                   </div>
 
-                  <div class="field" style="margin-top:12px;">
+                  <div class="field mt-12">
                     <label for="sApiKey">API Key (leave blank to preserve stored key)</label>
                     <div class="input-with-btn">
                       <input id="sApiKey" type="password" autocomplete="off" placeholder="Paste API key..." />
@@ -475,7 +636,7 @@
                     </div>
                   </div>
 
-                  <div class="field" style="margin-top:12px;">
+                  <div class="field mt-12">
                     <label for="sReasoningEffort">Reasoning Effort (Optional)</label>
                     <select id="sReasoningEffort">
                       <option value="">Default (auto)</option>
@@ -486,8 +647,8 @@
                     </select>
                   </div>
 
-                  <div style="margin-top:16px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-                    <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;">
+                  <div class="form-footer-row mt-16">
+                    <label class="check-inline">
                       <input type="checkbox" id="sClearKey" />
                       <span>Clear stored API key</span>
                     </label>
@@ -498,7 +659,7 @@
                   </div>
                 </form>
 
-                <div class="alert-banner" id="settingsTestBanner" hidden style="margin-top:14px;margin-bottom:0;"></div>
+                <div class="alert-banner mt-14 mb-0" id="settingsTestBanner" hidden></div>
               </div>
             </div>
           </div>
@@ -519,7 +680,7 @@
           <label for="rejectReasonInput">Rejection Reason (saved as negative feedback example)</label>
           <input id="rejectReasonInput" placeholder="Out of scope / invalid budget / duplicate..." required />
         </div>
-        <div class="composer-actions" style="justify-content:flex-end;">
+        <div class="composer-actions actions-end">
           <button type="button" id="rejectCancelBtn2">Cancel</button>
           <button type="submit" class="btn-outline-danger">Confirm Reject</button>
         </div>
@@ -545,7 +706,7 @@
 
 Add pricing, SLA, or onboarding guidelines here.</textarea>
         </div>
-        <div class="composer-actions" style="justify-content:flex-end;">
+        <div class="composer-actions actions-end">
           <button type="button" id="kbNewCancelBtn2">Cancel</button>
           <button type="submit" class="btn-cta">Create &amp; Reindex</button>
         </div>
@@ -566,14 +727,14 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
             <label for="createWsNameInput">Workspace Name</label>
             <input id="createWsNameInput" placeholder="Acme Revenue Ops" maxlength="120" required />
           </div>
-          <div class="composer-actions" style="justify-content:flex-end;margin-top:10px;">
+          <div class="composer-actions actions-end mt-10">
             <button type="button" id="createWsSwitchOpenBtn">Have a key? Switch</button>
             <button type="submit" class="btn-cta" id="createWsSubmitBtn">Create Workspace</button>
           </div>
         </form>
 
         <div id="createWsResultBox" hidden>
-          <div class="alert-banner warn" style="margin-bottom:10px;">
+          <div class="alert-banner warn mb-10">
             <strong>Save this key now &mdash; it won&rsquo;t be shown again.</strong>
           </div>
           <div class="field">
@@ -590,7 +751,7 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
               <button type="button" class="btn-sm" id="copyCreatedWsKeyBtn">Copy</button>
             </div>
           </div>
-          <div class="composer-actions" style="justify-content:flex-end;margin-top:10px;">
+          <div class="composer-actions actions-end mt-10">
             <button type="button" class="btn-cta" id="enterCreatedWsBtn">Switch to Workspace</button>
           </div>
         </div>
@@ -615,7 +776,7 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
             <label for="switchWsKeyInput">Workspace API Key</label>
             <input id="switchWsKeyInput" type="password" class="mono" placeholder="sp_live_..." required />
           </div>
-          <div class="composer-actions" style="justify-content:space-between;margin-top:10px;">
+          <div class="composer-actions actions-between mt-10">
             <button type="button" id="switchToSandboxBtn">Return to Public Sandbox</button>
             <button type="submit" class="btn-cta">Connect Workspace</button>
           </div>

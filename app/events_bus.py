@@ -21,13 +21,18 @@ class EventBroadcaster:
     events without blocking DB or LLM paths.
     """
 
-    def __init__(self, max_queue_size: int = 256, heartbeat_seconds: float = 15.0) -> None:
+    def __init__(
+        self,
+        max_queue_size: int = 256,
+        heartbeat_seconds: float = 15.0,
+        max_recent: int = 200,
+    ) -> None:
         self._lock = threading.Lock()
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]] = set()
         self._max_queue_size = max(16, max_queue_size)
         self.heartbeat_seconds = max(0.05, float(heartbeat_seconds))
         self.recent_events: list[dict[str, Any]] = []
-        self._max_recent = 50
+        self._max_recent = max(50, max_recent)
         self._closed = False
 
     @property

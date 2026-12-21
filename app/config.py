@@ -161,6 +161,7 @@ class Settings:
     github_target_repo: str = ""
     resend_api_key: str = ""
     email_from_address: str = "SiftPane <siftpane@siftpane.local>"
+    actions_dry_run: bool = False
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
@@ -258,6 +259,7 @@ class Settings:
             github_token=os.getenv("GITHUB_TOKEN", "").strip(),
             github_target_repo=os.getenv("GITHUB_TARGET_REPO", "").strip(),
             resend_api_key=os.getenv("RESEND_API_KEY", "").strip(),
+            actions_dry_run=_env_bool("ACTIONS_DRY_RUN", False),
             email_from_address=(
                 os.getenv("EMAIL_FROM_ADDRESS", "").strip()
                 or os.getenv("SMTP_FROM_EMAIL", "").strip()

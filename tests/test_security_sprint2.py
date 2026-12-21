@@ -145,8 +145,10 @@ def test_cross_workspace_isolation_events_kb_history_feedback_and_auth(tmp_path:
         assert client.get("/events", headers={"X-Workspace-Id": ws_a["workspace_id"]}).status_code == 401
         assert client.get("/events", headers={"X-API-Key": "sp_live_invalid_token"}).status_code == 401
 
-        # Tenant workspace cannot invoke host Gmail sync
-        assert client.post("/connectors/gmail/sync", headers=headers_a).status_code == 403
+        # Tenant workspace without own Gmail connector cannot fall back to host Gmail sync
+        unconf_gmail = client.post("/connectors/gmail/sync", headers=headers_a)
+        assert unconf_gmail.status_code == 400
+        assert "Widget & Connectors" in unconf_gmail.json()["detail"]
 
         # Metrics strictly scoped per workspace
         metrics_a = client.get("/metrics", headers=headers_a).json()

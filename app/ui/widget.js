@@ -41,8 +41,8 @@
   var border = isDark ? "#22252A" : "#E5E7EB";
   var ink = isDark ? "#F1F5F9" : "#0F172A";
   var muted = isDark ? "#94A3B8" : "#64748B";
-  var btnBg = "#1B4332";
-  var btnHover = "#143326";
+  var btnBg = "#2563eb";
+  var btnHover = "#1d4ed8";
   var btnInk = "#FFFFFF";
 
   var style = document.createElement("style");

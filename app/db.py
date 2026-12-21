@@ -19,6 +19,7 @@ from app.models import (
     ActionExecutionRecord,
     ActionExecutionStatus,
     AuditEntry,
+    ConnectorType,
     ContextUsedSummary,
     EventResponse,
     EventStatus,
@@ -35,6 +36,7 @@ from app.models import (
     TokenUsage,
     TriageDecision,
     WorkerStatusInfo,
+    WorkspaceConnectorRecord,
     WorkspaceRecord,
     compute_event_id,
     to_utc_iso,
@@ -213,6 +215,60 @@ class EventRepository(ABC):
         """Persist Fernet-encrypted BYOK LLM config for a workspace."""
 
     @abstractmethod
+    def get_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+    ) -> WorkspaceConnectorRecord | None:
+        """Fetch persisted connector configuration for a workspace."""
+
+    @abstractmethod
+    def list_workspace_connectors(
+        self,
+        workspace_id: str,
+    ) -> list[WorkspaceConnectorRecord]:
+        """List all persisted connector configurations for a workspace."""
+
+    @abstractmethod
+    def upsert_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+        enabled: bool,
+        config_json: str,
+        encrypted_secrets: str,
+        last_status: str | None = None,
+        last_error: str | None = None,
+    ) -> WorkspaceConnectorRecord:
+        """Create or update a workspace connector configuration cleanly."""
+
+    @abstractmethod
+    def update_connector_sync_state(
+        self,
+        workspace_id: str,
+        connector_type: str,
+        last_status: str,
+        last_error: str = "",
+        last_sync_at: str | None = None,
+    ) -> None:
+        """Update connector runtime sync status/timestamp without altering config or secrets."""
+
+    @abstractmethod
+    def delete_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+    ) -> bool:
+        """Delete a workspace connector record. Returns True if a row was deleted."""
+
+    @abstractmethod
+    def list_enabled_connectors(
+        self,
+        connector_type: str,
+    ) -> list[WorkspaceConnectorRecord]:
+        """List all enabled connectors of a given type across workspaces."""
+
+    @abstractmethod
     def claim_or_get_event(
         self,
         intake: IntakeEventRequest,
@@ -257,6 +313,7 @@ class EventRepository(ABC):
         limit: int = 50,
         offset: int = 0,
         workspace_id: str = "default",
+        include_processing: bool = False,
     ) -> tuple[list[EventResponse], int]:
         """Query events with optional filtering and pagination."""
 
@@ -761,6 +818,21 @@ class SQLiteEventRepository(EventRepository):
                         ON action_executions(event_id, created_at ASC);
                     CREATE INDEX IF NOT EXISTS idx_action_exec_ws_event
                         ON action_executions(workspace_id, event_id, created_at ASC);
+
+                    CREATE TABLE IF NOT EXISTS workspace_connectors (
+                        workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+                        connector_type TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 0,
+                        config_json TEXT NOT NULL DEFAULT '{}',
+                        encrypted_secrets TEXT NOT NULL DEFAULT '',
+                        last_sync_at TEXT,
+                        last_status TEXT NOT NULL DEFAULT 'unconfigured',
+                        last_error TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (workspace_id, connector_type)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_workspace_connectors_type_enabled
+                        ON workspace_connectors(connector_type, enabled);
                     """
                 )
                 self._conn.execute(
@@ -897,6 +969,161 @@ class SQLiteEventRepository(EventRepository):
                     """,
                     (encrypted_llm_config, workspace_id),
                 )
+
+    @staticmethod
+    def _row_to_workspace_connector(row: sqlite3.Row) -> WorkspaceConnectorRecord:
+        raw_type = str(row["connector_type"])
+        connector_type: ConnectorType = (
+            raw_type if raw_type in {"github", "gmail", "forms"} else "forms"  # type: ignore[assignment]
+        )
+        return WorkspaceConnectorRecord(
+            workspace_id=str(row["workspace_id"]),
+            connector_type=connector_type,
+            enabled=bool(row["enabled"]),
+            config_json=str(row["config_json"] or "{}"),
+            encrypted_secrets=str(row["encrypted_secrets"] or ""),
+            last_sync_at=row["last_sync_at"],
+            last_status=str(row["last_status"] or "unconfigured"),
+            last_error=str(row["last_error"] or ""),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def get_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+    ) -> WorkspaceConnectorRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM workspace_connectors
+                WHERE workspace_id = ? AND connector_type = ?
+                """,
+                (workspace_id, connector_type),
+            ).fetchone()
+            return self._row_to_workspace_connector(row) if row else None
+
+    def list_workspace_connectors(
+        self,
+        workspace_id: str,
+    ) -> list[WorkspaceConnectorRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM workspace_connectors
+                WHERE workspace_id = ?
+                ORDER BY connector_type ASC
+                """,
+                (workspace_id,),
+            ).fetchall()
+            return [self._row_to_workspace_connector(r) for r in rows]
+
+    def upsert_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+        enabled: bool,
+        config_json: str,
+        encrypted_secrets: str,
+        last_status: str | None = None,
+        last_error: str | None = None,
+    ) -> WorkspaceConnectorRecord:
+        now = utc_now_iso()
+        insert_status = last_status if last_status is not None else "unconfigured"
+        insert_error = last_error if last_error is not None else ""
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO workspace_connectors (
+                        workspace_id, connector_type, enabled, config_json,
+                        encrypted_secrets, last_sync_at, last_status, last_error, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    ON CONFLICT(workspace_id, connector_type) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        config_json = excluded.config_json,
+                        encrypted_secrets = excluded.encrypted_secrets,
+                        last_status = COALESCE(?, workspace_connectors.last_status),
+                        last_error = COALESCE(?, workspace_connectors.last_error),
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        workspace_id,
+                        connector_type,
+                        1 if enabled else 0,
+                        config_json,
+                        encrypted_secrets,
+                        insert_status,
+                        insert_error,
+                        now,
+                        last_status,
+                        last_error,
+                    ),
+                )
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM workspace_connectors
+                    WHERE workspace_id = ? AND connector_type = ?
+                    """,
+                    (workspace_id, connector_type),
+                ).fetchone()
+                assert row is not None
+                return self._row_to_workspace_connector(row)
+
+    def update_connector_sync_state(
+        self,
+        workspace_id: str,
+        connector_type: str,
+        last_status: str,
+        last_error: str = "",
+        last_sync_at: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE workspace_connectors
+                    SET last_status = ?,
+                        last_error = ?,
+                        last_sync_at = COALESCE(?, last_sync_at),
+                        updated_at = ?
+                    WHERE workspace_id = ? AND connector_type = ?
+                    """,
+                    (last_status, last_error, last_sync_at, now, workspace_id, connector_type),
+                )
+
+    def delete_workspace_connector(
+        self,
+        workspace_id: str,
+        connector_type: str,
+    ) -> bool:
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM workspace_connectors
+                    WHERE workspace_id = ? AND connector_type = ?
+                    """,
+                    (workspace_id, connector_type),
+                )
+                return cur.rowcount > 0
+
+    def list_enabled_connectors(
+        self,
+        connector_type: str,
+    ) -> list[WorkspaceConnectorRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM workspace_connectors
+                WHERE connector_type = ? AND enabled = 1
+                ORDER BY updated_at DESC, workspace_id ASC
+                """,
+                (connector_type,),
+            ).fetchall()
+            return [self._row_to_workspace_connector(r) for r in rows]
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> EventResponse:
@@ -1258,13 +1485,17 @@ class SQLiteEventRepository(EventRepository):
         limit: int = 50,
         offset: int = 0,
         workspace_id: str = "default",
+        include_processing: bool = False,
     ) -> tuple[list[EventResponse], int]:
         clauses: list[str] = ["workspace_id = ?"]
         params: list[Any] = [workspace_id]
 
         if status:
-            clauses.append("status = ?")
-            params.append(status)
+            if status == "queued" and include_processing:
+                clauses.append("status IN ('queued', 'processing')")
+            else:
+                clauses.append("status = ?")
+                params.append(status)
         if intent:
             clauses.append("intent = ?")
             params.append(intent)
@@ -2297,6 +2528,7 @@ class SQLiteEventRepository(EventRepository):
                 approval_queue_count=by_status.get("needs_approval", 0),
                 queue_depth=by_status.get("queued", 0),
                 processing_count=by_status.get("processing", 0),
+                queued_or_processing=by_status.get("queued", 0) + by_status.get("processing", 0),
                 dlq_count=by_status.get("dead_letter", 0),
                 total_tokens=total_tokens,
                 total_cost_usd=total_cost_usd,
