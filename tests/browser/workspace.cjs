@@ -15,7 +15,10 @@ const assert = require("node:assert/strict");
     const view = name => click('[data-view="' + name + '"]');
     await p.goto(url.href, {waitUntil:"domcontentloaded"});
     await p.locator(".message-row").first().waitFor();
-    const other = await b.newPage();
+    // Keep the profile alive when its last tab closes.
+    const profile = await b.newContext();
+    profile.setDefaultTimeout(6500);
+    let other = await profile.newPage();
     await other.goto(p.url(), {waitUntil:"domcontentloaded"});
     await other.locator(".message-row").first().waitFor();
     const publicCount = async () => (await (await other.request.get(new URL("/inbox/counts",other.url()).href)).json()).total_events;
@@ -29,14 +32,26 @@ const assert = require("node:assert/strict");
     const widget = p.frameLocator("#widgetPreviewFrame");
     await widget.locator("#spSubmit").waitFor();
     assert.ok(await widget.locator("#spSubmit").isDisabled());
+    await p.setViewportSize({width:320,height:568});
+    assert.ok(await widget.locator("#spPanel").evaluate(panel=>{
+      const rect=panel.getBoundingClientRect();
+      return rect.left>=0 && rect.right<=window.innerWidth && panel.scrollWidth<=panel.clientWidth;
+    }));
+    assert.ok(await widget.locator("#spEmail").evaluate(el=>parseFloat(getComputedStyle(el).fontSize)>=16));
+    await p.setViewportSize({width:1280,height:720});
     await click("#sandboxIntakeCreateWsBtn");
     await p.fill("#createWsNameInput","Harbor studio");
     await click("#createWsSubmitBtn");
     await p.locator("#enterCreatedWsBtn").waitFor();
+    assert.equal(await p.getAttribute("#createdWsKeyVal","type"), "password");
+    await click("#revealOwnerKey");
+    assert.equal(await p.getAttribute("#createdWsKeyVal","type"), "text");
     const ownerKey = await p.inputValue("#createdWsKeyVal");
     await click("#enterCreatedWsBtn");
     assert.equal(await p.textContent("#workspaceIndicatorLabel"), "Harbor studio");
-    assert.equal(await p.inputValue("#createdWsKeyVal"), "");
+    assert.ok(!(await p.inputValue("#createdWsKeyVal")));
+    assert.equal(await p.getAttribute("#createdWsKeyVal","type"), "password");
+    assert.equal(await p.inputValue("#createWsNameInput"), "");
     await p.waitForFunction(() => document.querySelector("#widgetPreviewFrame").src.includes("workspace_id="));
     await widget.locator('#spSubmit:enabled').waitFor();
     console.log("Private workspace opened with its own form");
@@ -170,47 +185,167 @@ const assert = require("node:assert/strict");
     await p.setViewportSize({width:1280,height:800});
     await click("#dismissReviewerKey");
     assert.ok(!(await p.inputValue("#reviewerKey")));
-    const checkSignIn = async (key,expected) => {
+    const noPersistentLogin = async page => {
+      assert.ok(await page.evaluate(() => !Object.keys(localStorage).some(k => k.startsWith("siftpane_ws") || k === "siftpane_workspace")));
+    };
+    await noPersistentLogin(p);
+
+    // An upgrade must never reuse a previous user's persistent key, even on a reload.
+    await other.evaluate(({id,key}) => {
+      localStorage.setItem("siftpane_ws_id",id);
+      localStorage.setItem("siftpane_ws_key",key);
+      localStorage.setItem("siftpane_ws_name","Harbor studio");
+      localStorage.setItem("siftpane_theme","dark");
+    },{id:workspaceId,key:ownerKey});
+    await other.reload({waitUntil:"domcontentloaded"});
+    await other.locator(".message-row").first().waitFor();
+    assert.equal(await other.textContent("#workspaceIndicatorLabel"),"Public demo");
+    await noPersistentLogin(other);
+    assert.equal(await other.evaluate(() => localStorage.getItem("siftpane_theme")),"dark");
+    for (const invalid of ["not-json",JSON.stringify({id:workspaceId,key:" "})]) {
+      await other.evaluate(value => sessionStorage.setItem("siftpane_workspace",value),invalid);
+      await other.reload({waitUntil:"domcontentloaded"});
+      await other.locator(".message-row").first().waitFor();
+      assert.equal(await other.textContent("#workspaceIndicatorLabel"),"Public demo");
+      assert.ok(await other.evaluate(() => !sessionStorage.getItem("siftpane_workspace")));
+    }
+
+    const reopenInbox = async () => {
+      await other.close();
+      other = await profile.newPage();
+      let sentCredentials = false;
+      const checkHeaders = request => {
+        if (request.headers()["x-api-key"] || request.headers()["x-workspace-id"]) sentCredentials = true;
+      };
+      other.on("request",checkHeaders);
+      await other.goto(url.origin);
+      await other.getByRole("link",{name:"Open inbox",exact:true}).click();
+      await other.locator(".message-row").first().waitFor();
+      other.off("request",checkHeaders);
+      assert.equal(sentCredentials,false);
+      assert.equal(await other.textContent("#workspaceIndicatorLabel"),"Public demo");
+      assert.doesNotMatch(await other.locator("body").innerText(),/Harbor|Website redesign for our new store/);
+    };
+    const submitSignIn = async (key,id = workspaceId) => {
       await other.click("#workspaceIndicatorBtn");
       await other.click("#switchWsIdInput");
-      await other.fill("#switchWsIdInput",workspaceId);
+      await other.fill("#switchWsIdInput",id);
       await other.click("#switchWsKeyInput");
       await other.fill("#switchWsKeyInput",key);
       await other.click("#switchWsForm button[type=submit]");
+    };
+    const checkSignIn = async (key,expected) => {
+      await submitSignIn(key);
       await other.locator("#switchWorkspaceModal").waitFor({state:"hidden",timeout:6500});
       assert.equal(await other.textContent("#workspaceIndicatorLabel"), expected);
-      assert.equal(await other.evaluate(() => localStorage.getItem("siftpane_ws_name")), "Harbor studio");
-
-      // Restore a session from the build that stored the workspace ID as its display name.
-      await other.evaluate(id => localStorage.setItem("siftpane_ws_name",id),workspaceId);
+      await noPersistentLogin(other);
       await other.reload({waitUntil:"domcontentloaded"});
       await other.locator("#workspaceIndicatorName").filter({hasText:"Harbor studio"}).waitFor({timeout:6500});
       assert.equal(await other.textContent("#workspaceIndicatorLabel"), expected);
-      assert.equal(await other.evaluate(() => localStorage.getItem("siftpane_ws_name")), "Harbor studio");
+      await noPersistentLogin(other);
     };
+    // Delay a valid response until after the user has canceled the switch.
+    let unblock, started;
+    const hold = new Promise(resolve => { unblock = resolve; });
+    const checking = new Promise(resolve => { started = resolve; });
+    const delayLogin = async route => {
+      if (!route.request().headers()["x-api-key"]) return route.continue();
+      const response = await route.fetch();
+      started();
+      await hold;
+      await route.fulfill({response});
+    };
+    await other.route("**/inbox/counts",delayLogin);
+    await submitSignIn(ownerKey);
+    await checking;
+    const canceled = other.waitForEvent("requestfailed",r => r.url().endsWith("/inbox/counts"));
+    await other.keyboard.press("Escape");
+    unblock();
+    await canceled;
+    await other.unroute("**/inbox/counts",delayLogin);
+    assert.equal(await other.textContent("#workspaceIndicatorLabel"),"Public demo");
+    assert.ok(!(await other.inputValue("#switchWsKeyInput")));
     await checkSignIn(ownerKey,"Harbor studio");
+    await submitSignIn("invalid-key");
+    await other.getByText("Check your workspace ID and access key.").waitFor();
+    assert.ok(!(await other.inputValue("#switchWsKeyInput")));
+    assert.equal(await other.textContent("#workspaceIndicatorLabel"),"Harbor studio");
+    await other.click("#switchWsCloseBtn");
+    // A new page opened by the private tab can inherit its sessionStorage.
+    const newTab = other.waitForEvent("popup");
+    await other.evaluate(() => { window.open("/app","_blank"); });
+    const popup = await newTab;
+    await popup.locator(".message-row").first().waitFor();
+    assert.equal(await popup.textContent("#workspaceIndicatorLabel"),"Public demo");
+    await popup.close();
+    assert.equal(await other.textContent("#workspaceIndicatorLabel"),"Harbor studio");
+
+    // Switch directly between owners while the first workspace has a pending read.
+    const second = await (await profile.request.post(new URL("/workspaces",url).href,
+      {data:{name:"Second studio"}})).json();
+    await other.fill("#composerTextarea","Unsent private reply");
+    await other.click('[data-view="kb"]');
+    await other.locator("#kbActiveFilename").filter({hasText:/shipping and returns/i}).waitFor();
+    await other.click('[data-view="settings"]');
+    await other.locator("#settingsActiveProvider").filter({hasText:"Standard"}).waitFor();
+    await other.click("[data-mode=external]");
+    await other.fill("#sApiKey","unsaved-test-value");
+    let reads = 0;
+    await other.route("**/knowledge-base/docs",route => {
+      reads++;
+      return route.fulfill({status:503,json:{detail:"Temporary outage"}});
+    });
+    await other.click('[data-view="kb"]');
+    await other.getByText(/Waking SiftPane/).waitFor();
+    await submitSignIn(second.api_key,second.workspace_id);
+    await other.locator("#workspaceIndicatorName").filter({hasText:"Second studio"}).waitFor();
+    assert.ok(!(await other.inputValue("#sApiKey")));
+    assert.ok(!(await other.inputValue("#kbEditorTextarea")));
+    assert.doesNotMatch(await other.locator("body").textContent(),
+      /Harbor studio|Website inquiry for Harbor|Unsent private reply|Shipping and returns/i);
+    await other.waitForTimeout(1650);
+    assert.equal(reads,1,"A previous workspace request was retried after switching");
+    await other.unroute("**/knowledge-base/docs");
+    console.log("Switching owners clears drafts, provider keys, documents and pending retries");
+    await reopenInbox();
     await checkSignIn(reviewerKey,"Harbor studio · Reviewer");
     await other.locator(".message-row").first().waitFor({timeout:6500});
     for (const panel of ["kb", "widget", "settings"]) {
       assert.ok(await other.locator('[data-view="' + panel + '"]').isHidden());
     }
+    await other.setViewportSize({width:320,height:568});
+    assert.ok(await other.locator("#workspaceIndicatorRole").isVisible());
+    assert.ok(await other.locator("#searchInput").evaluate(el=>{
+      const style=getComputedStyle(el);
+      return el.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)>=60;
+    }), "Reviewer name and role must leave room for Search");
+    await other.setViewportSize({width:1280,height:720});
     const headers = {"X-Workspace-Id":workspaceId,"X-API-Key":reviewerKey};
     const getAsReviewer = path => other.request.get(new URL(path,url).href,{headers});
     assert.equal((await getAsReviewer("/metrics")).status(),200);
     for (const path of ["/team", "/settings/runtime", "/connectors", "/knowledge-base/docs"]) {
       assert.equal((await getAsReviewer(path)).status(),403);
     }
+    await reopenInbox();
+    console.log("Private access survives refresh only. New tabs and Open inbox use the public demo.");
+    await checkSignIn(reviewerKey,"Harbor studio · Reviewer");
+    await other.locator("#sseStatusText").filter({hasText:"Connected"}).waitFor();
+    await other.locator(".message-row").filter({hasText:subject}).first().waitFor();
     p.once("dialog", dialog => dialog.accept());
     await click("#memberList .revoke-reviewer");
     await p.locator("#memberList li").waitFor({state:"detached"});
     assert.equal((await getAsReviewer("/inbox/counts")).status(),401);
+    await other.locator("#workspaceIndicatorLabel").filter({hasText:"Public demo"}).waitFor({timeout:10000});
+    assert.ok(await other.evaluate(() => !sessionStorage.getItem("siftpane_workspace")));
+    assert.doesNotMatch(await other.locator("body").textContent(),/Website inquiry for Harbor/);
     console.log("Reviewer sign-in, role limits, one-time key and revocation passed");
 
     await click("#workspaceIndicatorBtn");
     await click("#switchToSandboxBtn");
     assert.equal(await p.textContent("#workspaceIndicatorLabel"), "Public demo");
+    assert.ok(await p.evaluate(() => !sessionStorage.getItem("siftpane_workspace")));
     await view("all");
-    await p.locator(".message-row").first().waitFor();
+    await p.locator(".message-row").nth(3).waitFor();
     assert.equal(await p.locator(".message-row").count(), 4);
     assert.doesNotMatch(await p.locator("body").textContent(), /Website inquiry for Harbor/);
     assert.equal(await p.inputValue("#ghSecretInput"), "");

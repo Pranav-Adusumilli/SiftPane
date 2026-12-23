@@ -113,7 +113,6 @@
     pageFilter: null,
     streamOnline: false,
     streamFailures: 0,
-    accessExpired: false,
     edits: new Map(),
     reviewing: false,
     rejection: null,
@@ -198,6 +197,7 @@
   }
 
   function showToast(msg, variant) {
+    if (!msg) return;
     var el = $("toast");
     var effectiveVariant = variant || "ok";
     var timeoutMs = 4200;
@@ -222,83 +222,84 @@
     return headers;
   }
 
-  function apiJson(url, opts) {
-    var reqOpts = Object.assign({}, opts || {});
-    var session = state.workspaceApiKey;
-    if (url !== "/workspaces") {
-      reqOpts.headers = workspaceAuthHeaders(reqOpts.headers);
-    }
-    var method = String(reqOpts.method || "GET").toUpperCase();
-    var canRetry = method === "GET";
-    var backoffMs = [1500, 3000, 5000];
-    var notifiedWake = false;
+  // Each sign-in gets a separate lifetime, even when returning to the same workspace.
+  let workspaceRequests = new AbortController();
 
-    function attemptFetch(attempt) {
-      return fetch(url, reqOpts)
-        .then(function (res) {
-          if (canRetry && (res.status === 502 || res.status === 503 || res.status === 504) && attempt < backoffMs.length) {
-            if (!notifiedWake) {
-              notifiedWake = true;
-              showToast("Waking SiftPane service, retrying...", "warn");
-            }
-            return new Promise(function (resolve) {
-              setTimeout(function () { resolve(attemptFetch(attempt + 1)); }, backoffMs[attempt]);
-            });
-          }
-          return res.json().catch(function () { return {}; }).then(function (data) {
-            if (session !== state.workspaceApiKey) {
-              var stale = new Error("This request belongs to the previous workspace.");
-              stale.status = 409;
-              throw stale;
-            }
-            if (!res.ok) {
-              var detail = typeof data.detail === "string"
-                ? data.detail
-                : data.detail
-                ? JSON.stringify(data.detail)
-                : ("HTTP " + res.status + " (service unavailable or waking)");
-              var err = new Error(detail);
-              err.status = res.status;
-              err.isSandboxReadOnly = res.status === 403 && detail.indexOf("Public sandbox is read-only") !== -1;
-              throw err;
-            }
-            return data;
-          });
-        })
-        .catch(function (err) {
-          if (canRetry && !(err && typeof err.status === "number") && attempt < backoffMs.length) {
-            if (!notifiedWake) {
-              notifiedWake = true;
-              showToast("Waking SiftPane service, retrying...", "warn");
-            }
-            return new Promise(function (resolve) {
-              setTimeout(function () { resolve(attemptFetch(attempt + 1)); }, backoffMs[attempt]);
-            });
-          }
-          throw err;
-        });
-    }
+  async function apiJson(url, opts = {}) {
+    const signup = url === "/workspaces";
+    const signal = opts.signal || workspaceRequests.signal;
+    const request = { ...opts, signal, cache: "no-store", redirect: "error" };
+    if (!signup) request.headers = workspaceAuthHeaders(opts.headers);
+    const delays = (opts.method || "GET").toUpperCase() === "GET" ? [1500, 3000, 5000] : [];
 
-    return attemptFetch(0);
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted();
+      let res;
+      try {
+        res = await fetch(url, request);
+      } catch (err) {
+        signal.throwIfAborted();
+        if (attempt >= delays.length) throw err;
+      }
+      signal.throwIfAborted();
+      if (attempt < delays.length && (!res || [502, 503, 504].includes(res.status))) {
+        if (!attempt) showToast("Waking SiftPane service, retrying...", "warn");
+        await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+        continue;
+      }
+      // A forbidden operation can be a role restriction. Only the inbox check confirms a 403 sign-out.
+      if (!signup && state.workspaceApiKey &&
+          (res.status === 401 || (res.status === 403 && url === "/inbox/counts"))) {
+        signOut(true);
+        signal.throwIfAborted();
+      }
+      const data = await res.json().catch(() => ({}));
+      signal.throwIfAborted();
+      if (!res.ok) {
+        const detail = typeof data.detail === "string" ? data.detail :
+          data.detail ? JSON.stringify(data.detail) : "HTTP " + res.status;
+        const err = new Error(detail);
+        err.status = res.status;
+        err.isSandboxReadOnly = res.status === 403 && detail.includes("Public sandbox is read-only");
+        throw err;
+      }
+      return data;
+    }
+  }
+
+  const WORKSPACE_SESSION = "siftpane_workspace";
+
+  function validCredential(value) {
+    return typeof value === "string" && /^[\x20-\x7e]+$/.test(value) && value.trim() === value;
+  }
+
+  function clearWorkspaceSession() {
+    try { sessionStorage.removeItem(WORKSPACE_SESSION); } catch (_e) { /* Storage disabled. */ }
   }
 
   function saveWorkspaceCredentials(wsId, apiKey, name) {
+    // A canceled request must not surface another workspace's errors or repeat a GET.
+    workspaceRequests.abort(new DOMException("", "AbortError"));
+    workspaceRequests = new AbortController();
     state.workspaceId = wsId || "default";
     state.workspaceApiKey = apiKey || "";
     state.workspaceName = name || "Workspace";
+    clearWorkspaceSession();
+    if (state.workspaceId === "default" || !apiKey) return;
     try {
-      if (state.workspaceId === "default") {
-        localStorage.removeItem("siftpane_ws_id");
-        localStorage.removeItem("siftpane_ws_key");
-        localStorage.removeItem("siftpane_ws_name");
-      } else {
-        localStorage.setItem("siftpane_ws_id", state.workspaceId);
-        localStorage.setItem("siftpane_ws_key", state.workspaceApiKey);
-        localStorage.setItem("siftpane_ws_name", state.workspaceName);
-      }
+      sessionStorage.setItem(WORKSPACE_SESSION, JSON.stringify({ id: wsId, key: apiKey }));
     } catch (_e) {
-      // ignore storage failures
+      // With storage disabled, the key stays in memory until the page unloads.
     }
+  }
+
+  function signOut(expired = false) {
+    closeSwitchWsModal();
+    closeCreateWsModal();
+    saveWorkspaceCredentials("default", "", "Public Sandbox");
+    reloadWorkspaceSession();
+    showToast(expired ? "Workspace access ended. Sign in with a valid key." : "Signed out.",
+      expired ? "warn" : "ok");
   }
 
   const STATUS_NAMES = {
@@ -371,7 +372,7 @@
     $("setupPrivate").hidden = !demo || !["gmail","github","sender"].includes(state.source);
     $("detailSendTestBtn").hidden = demo || isReviewer();
     if (state.workspaceId === "default") {
-      $("demoCaption").textContent = demo ? "Sample messages only. Test in your own inbox." :
+      $("demoCaption").textContent = demo ? "This demo shows sample messages only." :
         "Shared inbox. People with access can see messages here.";
     }
   }
@@ -549,6 +550,16 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     }
   }
 
+  let pendingLogin;
+
+  function cancelLogin() {
+    pendingLogin?.abort();
+    pendingLogin = null;
+    $("createWsSubmitBtn").disabled = $("switchWsSubmitBtn").disabled = false;
+    $("switchWsIdInput").disabled = $("switchWsKeyInput").disabled = false;
+    $("createWsNameInput").disabled = false;
+  }
+
   function openCreateWsModal() {
     $("createWsForm").hidden = false;
     $("createWsResultBox").hidden = true;
@@ -557,8 +568,16 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("createWsNameInput").focus();
   }
 
+  function setKeyVisibility(input, button, visible) {
+    input.type = visible ? "text" : "password";
+    button.textContent = visible ? "Hide" : "Show";
+  }
+
   function closeCreateWsModal() {
+    cancelLogin();
     $("createWorkspaceModal").hidden = true;
+    $("createWsNameInput").value = "";
+    setKeyVisibility($("createdWsKeyVal"), $("revealOwnerKey"), false);
     $("createdWsKeyVal").value = "";
     $("createdWsIdVal").value = "";
   }
@@ -576,10 +595,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
   function openSwitchWsModal() {
     resetSwitchWsInputs();
+    $("switchToSandboxBtn").hidden = !state.workspaceApiKey;
     $("switchWorkspaceModal").hidden = false;
   }
 
   function closeSwitchWsModal() {
+    cancelLogin();
     resetSwitchWsInputs();
     $("switchWorkspaceModal").hidden = true;
   }
@@ -594,18 +615,36 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
   }
 
   function initWorkspaceSession() {
+    // Discard persistent credentials left by older builds without signing anyone in.
     try {
-      var savedId = localStorage.getItem("siftpane_ws_id");
-      var savedKey = localStorage.getItem("siftpane_ws_key");
-      var savedName = localStorage.getItem("siftpane_ws_name");
-      if (savedId && savedId !== "default" && savedKey) {
-        state.workspaceId = savedId;
-        state.workspaceApiKey = savedKey;
-        state.workspaceName = savedName === savedId ? "" : savedName;
+      localStorage.removeItem("siftpane_ws_key");
+      localStorage.removeItem("siftpane_ws_id");
+      localStorage.removeItem("siftpane_ws_name");
+    } catch (_e) { /* Storage disabled. */ }
+
+    // A new tab can inherit a copy of its opener's session storage. Only resume a reload.
+    try {
+      const reload = performance.getEntriesByType("navigation")[0]?.type === "reload";
+      const saved = reload && JSON.parse(sessionStorage.getItem(WORKSPACE_SESSION));
+      if (validCredential(saved?.id) && saved.id !== "default" && validCredential(saved.key)) {
+        state.workspaceId = saved.id;
+        state.workspaceApiKey = saved.key;
+        state.workspaceName = "";
+      } else {
+        clearWorkspaceSession();
       }
     } catch (_e) {
-      // ignore storage errors
+      clearWorkspaceSession();
     }
+    // Back/forward cache can restore the entire private page without running this script again.
+    window.addEventListener("pagehide", event => {
+      closeSwitchWsModal();
+      closeCreateWsModal();
+      if (!event.persisted || !state.workspaceApiKey) return;
+      clearWorkspaceSession();
+      document.body.hidden = true;
+      window.addEventListener("pageshow", () => location.replace("/app"), { once: true });
+    });
     updateWorkspaceUiChrome();
     try {
       var params = new URLSearchParams(window.location.search);
@@ -625,7 +664,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
   function isReviewer() { return state.workspaceApiKey.startsWith("sp_review_"); }
 
-  function reloadWorkspaceSession() {
+  function reloadWorkspaceSession(keepView = false) {
+    clearTimeout(state.searchTimer);
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+    refreshAgain = false;
+    $("kbNewModal").hidden = $("shortcutsModal").hidden = true;
     controls.reset();
     state.savedOptions = null;
     state.activeKbFilename = null;
@@ -638,7 +682,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("qualityResult").replaceChildren();
     ["detailContainer", "analyticsKpiGrid", "statusSvgChart", "intentSvgChart", "reportDetails",
       "dlqTableBody", "ghErrorBanner", "gmErrorBanner", "settingsMaskBadge", "settingsActiveProvider",
-      "ghSecretHint", "gmPasswordHint", "settingsTestBanner"].forEach(id => $(id).replaceChildren());
+      "ghSecretHint", "gmPasswordHint", "settingsTestBanner", "ghTestResultBanner", "gmTestResultBanner",
+      "ghLastSyncText", "gmLastSyncText", "ghCardStatusText", "gmCardStatusText", "kbChunksBadge",
+      "connTextGmail", "connTextGithub", "connTextEmail", "sidebarActiveModel"].forEach(id => $(id).replaceChildren());
+    document.querySelectorAll(".nav-badge, .pill-count, #kbFileCount").forEach(el => { el.textContent = "0"; });
+    syncStatusOptions();
+    $("prevPage").hidden = $("nextPage").hidden = true;
     $("ghErrorBanner").hidden = $("gmErrorBanner").hidden = true;
     state.draftReplyText = state.internalNoteText = state.originalAiReply = "";
     $("settingsForm").reset();
@@ -648,12 +697,14 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("gmailConnectorForm").reset();
     $("syncGmailBtn").hidden = true;
     $("senderStatus").textContent = "";
-    const source = state.view === "widget" && !isReviewer() ? state.source : "";
-    if (source !== "forms" || state.formsTab !== "widget") $("widgetPreviewFrame").removeAttribute("src");
+    const source = keepView && state.view === "widget" ? state.source : "";
+    $("widgetPreviewFrame").removeAttribute("src");
     const preset = document.querySelector("[data-preset].active")?.dataset.preset || "project";
     openSource("");
+    $("simForm").reset();
     applyPreset(preset);
     state.searchQuery = $("searchInput").value = "";
+    state.intentFilter = $("intentFilter").value = "";
     $("senderForm").reset();
     $("senderCard").hidden = true;
     $("sApiKey").value = "";
@@ -664,12 +715,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     state.pageFilter = null;
     state.streamOnline = false;
     state.streamFailures = 0;
-    state.accessExpired = false;
     syncPendingPolling(false);
     state.evalInfo = null;
     state.metrics = null;
     $("appShell").classList.remove("reading");
-    if (isReviewer()) state.view = "inbox";
     state.detailGeneration++;
     state.listGeneration++;
     state.edits.clear();
@@ -695,12 +744,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     connectSse();
     loadHealthStatus();
     loadConnectors();
+    if (keepView) loadEvents();
+    else setView("inbox");
     loadMetrics();
-    loadEvents();
     if (state.view === "kb") loadKbDocs();
     if (state.view === "dlq") loadDlqTable();
     if (state.view === "settings") { loadRuntimeSettings(); controls.loadTeam(); }
-    if (isReviewer()) setView("inbox");
   }
 
   /* Theme Persistence */
@@ -733,6 +782,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
   /* Navigation & View Switching */
   function setView(viewName) {
     if (isReviewer() && !["inbox","all","analytics"].includes(viewName)) return;
+    if (viewName !== state.view && $("toast").classList.contains("ok")) $("toast").classList.remove("show");
     if (state.view === "settings" && viewName !== "settings") controls.clearReviewerKey();
     toggleMenu(false);
     $("appShell").classList.remove("reading");
@@ -778,14 +828,28 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
   function setStatusFilter(status, skipViewCheck) {
     state.statusFilter = status;
+    $("statusFilter").value = status;
     document.querySelectorAll("#statusPillBar .filter-pill").forEach(function (pill) {
-      pill.classList.toggle("active", pill.getAttribute("data-status") === status);
+      const active = pill.dataset.status === status;
+      pill.classList.toggle("active", active);
+      pill.setAttribute("aria-pressed", String(active));
     });
     if (!skipViewCheck && state.view !== "inbox" && state.view !== "all") {
       setView("all");
       return;
     }
     loadEvents();
+  }
+
+  // The compact picker and desktop buttons share labels, counts and selection.
+  function syncStatusOptions() {
+    const picker = $("statusFilter");
+    document.querySelectorAll("#statusPillBar .filter-pill").forEach((pill, index) => {
+      const text = pill.firstChild.textContent.trim() + " (" + pill.querySelector(".pill-count").textContent + ")";
+      if (!picker.options[index]) picker.add(new Option(text, pill.dataset.status));
+      else if (picker.options[index].text !== text) picker.options[index].text = text;
+    });
+    picker.value = state.statusFilter;
   }
 
   function connectorVisual(status) {
@@ -993,6 +1057,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         return loadConnectors();
       })
       .catch(function (err) {
+        if (err.name === "AbortError") return;
         $("ghTestResultBanner").hidden = false;
         $("ghTestResultBanner").className = "alert-banner mt-12 mb-0";
         $("ghTestResultBanner").textContent = err.message;
@@ -1022,6 +1087,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         return Promise.all([loadConnectors(), loadMetrics(), loadEvents()]);
       })
       .catch(function (err) {
+        if (err.name === "AbortError") return;
         banner.className = "alert-banner mt-12 mb-0";
         banner.textContent = err.message;
         showToast(err.message, "err");
@@ -1085,6 +1151,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         return loadConnectors();
       })
       .catch(function (err) {
+        if (err.name === "AbortError") return;
         $("gmTestResultBanner").hidden = false;
         $("gmTestResultBanner").className = "alert-banner mt-12 mb-0";
         $("gmTestResultBanner").textContent = err.message;
@@ -1118,6 +1185,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         return loadConnectors();
       })
       .catch(function (err) {
+        if (err.name === "AbortError") return;
         banner.className = "alert-banner mt-12 mb-0";
         banner.textContent = err.message;
         showToast(err.message, "err");
@@ -1167,7 +1235,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
   }
 
   function syncPendingPolling(hasPending) {
-    if (hasPending && !state.streamOnline && !document.hidden && !state.accessExpired) {
+    if (hasPending && !state.streamOnline && !document.hidden) {
       if (!state.pendingPollTimer) {
         state.pendingPollTimer = setTimeout(function () {
           state.pendingPollTimer = null;
@@ -1185,15 +1253,9 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     var full = state.view === "analytics";
     return apiJson(full ? "/metrics" : "/inbox/counts")
       .then(function (m) {
-        // Older sessions cached the ID as the name. Repair just the label, never another tab's credentials.
         if (m.workspace_name && m.workspace_name !== state.workspaceName) {
           state.workspaceName = m.workspace_name;
           updateWorkspaceLabel();
-          try {
-            if (localStorage.getItem("siftpane_ws_id") === state.workspaceId) {
-              localStorage.setItem("siftpane_ws_name", state.workspaceName);
-            }
-          } catch (_e) { /* The current session still has the name. */ }
         }
         if (generation !== state.metricsGeneration) return;
         state.metrics = m;
@@ -1215,6 +1277,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         $("pillSpam").textContent = st.processed || 0;
         $("pillFailed").textContent = st.failed || 0;
         $("pillAll").textContent = totalEvents;
+        syncStatusOptions();
 
         $("sidebarActiveModel").textContent = providerName(m.active_triage_provider);
         if (full) renderAnalytics(m);
@@ -1394,7 +1457,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     var ev = state.selectedDetail && state.selectedDetail.event;
     if (!ev || !ev.review_version || state.reviewing || ev.event_id !== state.selectedEventId ||
         ev.workspace_id !== state.workspaceId || !["inbox", "all"].includes(state.view) ||
-        (window.matchMedia("(max-width: 820px)").matches && !$("appShell").classList.contains("reading")) ||
+        !$("detailPane").getClientRects().length ||
         (state.workspaceId === "default" && state.sandboxReadonly)) return null;
     return ev;
   }
@@ -1551,7 +1614,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         "</div>" +
         draftingBannerHtml +
         '<div class="composer-body">' +
-          '<textarea class="composer-textarea" id="composerTextarea" aria-label="Reply or internal note" ' + (composerReadonly ? "readonly" : "") + ' placeholder="' + (state.composerTab === "reply" ? replyPlaceholder : "Add internal reviewer note...") + '">' + escapeHtml(activeTextVal) + "</textarea>" +
+          '<textarea class="composer-textarea" id="composerTextarea" autocomplete="off" aria-label="Reply or internal note" ' + (composerReadonly ? "readonly" : "") + ' placeholder="' + (state.composerTab === "reply" ? replyPlaceholder : "Add internal reviewer note...") + '">' + escapeHtml(activeTextVal) + "</textarea>" +
         "</div>" +
         (isNeedsApproval ? controls.options(detail) : "") +
         (readonly ? '<div class="sample-footer">Example draft · Nothing will be sent <button type="button" class="inline-link-btn" data-start-demo>Try your own message →</button></div>' : "") +
@@ -1769,11 +1832,11 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
           var reason = ev.dlq_reason || ev.error_msg || "Max retries exceeded";
           return (
             "<tr>" +
-              "<td><strong>" + escapeHtml(sender) + "</strong></td>" +
-              "<td><div>" + escapeHtml(ev.subject || "(no subject)") + '</div><div class="mono audit-meta">' + escapeHtml(sourceLabel(ev.source)) + "</div></td>" +
-              '<td class="error-text">' + escapeHtml(reason.slice(0, 140)) + "</td>" +
-              '<td class="mono tabular">' + ev.attempt_count + " / " + ev.max_attempts + "</td>" +
-              '<td class="tabular secondary-text">' + escapeHtml(relativeTime(ev.updated_at)) + "</td>" +
+              '<td data-label="Sender"><strong>' + escapeHtml(sender) + "</strong></td>" +
+              '<td data-label="Subject"><div>' + escapeHtml(ev.subject || "(no subject)") + '</div><div class="mono audit-meta">' + escapeHtml(sourceLabel(ev.source)) + "</div></td>" +
+              '<td data-label="Reason" class="error-text">' + escapeHtml(reason.slice(0, 140)) + "</td>" +
+              '<td data-label="Retries" class="mono tabular">' + ev.attempt_count + " / " + ev.max_attempts + "</td>" +
+              '<td data-label="Updated" class="tabular secondary-text">' + escapeHtml(relativeTime(ev.updated_at)) + "</td>" +
               '<td><button type="button" class="btn-sm js-dlq-retry" data-id="' + escapeHtml(ev.event_id) + '">Retry</button></td>' +
             "</tr>"
           );
@@ -1841,6 +1904,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         return Promise.all([loadMetrics(), loadEvents(), loadConnectors()]);
       })
       .catch(function (err) {
+        if (err.name === "AbortError") return;
         var detail = String(err.message || "Gmail sync failed");
         var isUnconf = err.status === 400 && (detail.indexOf("Widget & Connectors") !== -1 || detail.indexOf("GMAIL_IMAP_USER") !== -1);
         if (resultBannerEl) {
@@ -2274,6 +2338,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         banner.textContent = res.ok ? "Connection works. Save changes to use this model." : "Couldn’t connect. " + res.message;
       })
       .catch(function (err) {
+        if (err.name === "AbortError") return;
         banner.className = "alert-banner";
         banner.textContent = "Failed: " + err.message;
       })
@@ -2363,12 +2428,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
   var refreshTimer, refreshing = false, refreshAgain = false;
   function handleSseFrame() {
-    if (document.hidden || state.accessExpired) return;
+    if (document.hidden) return;
     if (refreshing) { refreshAgain = true; return; }
     if (refreshTimer) return;
     refreshTimer = setTimeout(function () {
       refreshTimer = null;
-      if (document.hidden || state.accessExpired) return;
+      if (document.hidden) return;
       refreshing = true;
       var calls = [loadMetrics()];
       if (state.view === "dlq") calls.push(loadDlqTable());
@@ -2393,17 +2458,13 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
     fetch("/events/stream", {
       headers: workspaceAuthHeaders(),
+      cache: "no-store", redirect: "error",
       signal: ctrl.signal,
     })
       .then(function (res) {
         if (ctrl.signal.aborted) return;
         if (res.status === 401 || res.status === 403) {
-          state.accessExpired = true;
-          state.streamOnline = false;
-          syncPendingPolling(false);
-          $("sseDot").className = "dot dot-amber";
-          $("sseStatusText").textContent = "Check workspace key";
-          showToast("Access expired. Switch workspace to enter a valid key.", "warn");
+          signOut(true);
           return;
         }
         retryAfterMs = Math.max(0, Number(res.headers.get("Retry-After")) || 0) * 1000;
@@ -2524,6 +2585,8 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
   function toggleMenu(open) {
     $("appShell").classList.toggle("menu-open", open);
     $("openNav").setAttribute("aria-expanded", String(open));
+    document.querySelector(".main-column").inert = open;
+    if (open) $("closeNav").focus();
   }
 
   function bindEvents() {
@@ -2550,9 +2613,23 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       } catch (err) { showToast(err.message, "err"); }
     };
     $("openNav").onclick = () => toggleMenu(true);
-    $("closeNav").onclick = () => toggleMenu(false);
+    $("closeNav").onclick = () => { toggleMenu(false); $("openNav").focus(); };
+    $("appShell").addEventListener("click", event => {
+      if (event.target === $("appShell") && $("appShell").classList.contains("menu-open")) toggleMenu(false);
+    });
+    const compactNav = window.matchMedia("(max-width: 1080px)");
+    const updateNavigation = () => {
+      $("searchInput").placeholder = compactNav.matches ? "Search" : "Search messages or people";
+      if (!compactNav.matches) toggleMenu(false);
+    };
+    compactNav.addEventListener("change", updateNavigation);
+    updateNavigation();
     $("backToList").onclick = () => $("appShell").classList.remove("reading");
-    document.addEventListener("visibilitychange", handleSseFrame);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) return handleSseFrame();
+      setKeyVisibility($("createdWsKeyVal"), $("revealOwnerKey"), false);
+      setKeyVisibility($("sApiKey"), $("toggleKeyVisBtn"), false);
+    });
     // Catch up on other instances' updates and expired snoozes.
     var lastCatchUp = Date.now();
     setInterval(function () {
@@ -2606,88 +2683,94 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     });
     $("createWsCloseBtn").addEventListener("click", closeCreateWsModal);
     $("createWsSwitchOpenBtn").addEventListener("click", function () {
-      $("createWorkspaceModal").hidden = true;
+      closeCreateWsModal();
       openSwitchWsModal();
     });
     $("switchWsCloseBtn").addEventListener("click", closeSwitchWsModal);
     unlockReadonlyInputOnInteract($("switchWsIdInput"));
     unlockReadonlyInputOnInteract($("switchWsKeyInput"));
 
-    $("createWsForm").addEventListener("submit", function (evt) {
+    $("createWsForm").addEventListener("submit", async function (evt) {
       evt.preventDefault();
-      var wsName = $("createWsNameInput").value.trim();
-      if (!wsName) return;
-      $("createWsSubmitBtn").disabled = true;
-      apiJson("/workspaces", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: wsName }),
-      })
-        .then(function (created) {
-          saveWorkspaceCredentials(created.workspace_id, created.api_key, created.name);
-          $("createdWsIdVal").value = created.workspace_id;
-          $("createdWsKeyVal").value = created.api_key;
-          reloadWorkspaceSession();
-          $("createWorkspaceModal").hidden = false;
-          $("createWsForm").hidden = true;
-          $("createWsResultBox").hidden = false;
-          showToast("Created workspace " + created.name, "ok");
-        })
-        .catch(function (err) {
-          showToast(err.message, "err");
-        })
-        .finally(function () {
-          $("createWsSubmitBtn").disabled = false;
+      const name = $("createWsNameInput").value.trim();
+      if (!name || pendingLogin) return;
+      const attempt = pendingLogin = new AbortController();
+      $("createWsSubmitBtn").disabled = $("createWsNameInput").disabled = true;
+      try {
+        const created = await apiJson("/workspaces", {
+          method: "POST", signal: attempt.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
         });
+        if (attempt.signal.aborted) return;
+        if (!validCredential(created.workspace_id) || !validCredential(created.api_key)) {
+          throw new Error("Could not confirm workspace creation.");
+        }
+        const fromDemo = state.workspaceId === "default";
+        saveWorkspaceCredentials(created.workspace_id, created.api_key, created.name);
+        reloadWorkspaceSession(fromDemo);
+        $("createdWsIdVal").value = created.workspace_id;
+        $("createdWsKeyVal").value = created.api_key;
+        $("createWsNameInput").value = "";
+        $("createWsForm").hidden = true;
+        $("createWsResultBox").hidden = false;
+        showToast("Created workspace " + created.name, "ok");
+      } catch (err) {
+        if (!attempt.signal.aborted) showToast(err.message, "err");
+      } finally {
+        if (pendingLogin === attempt) cancelLogin();
+      }
     });
 
-    $("copyCreatedWsIdBtn").addEventListener("click", function () {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText($("createdWsIdVal").value).then(function () {
-          showToast("Workspace ID copied", "ok");
-        });
-      }
-    });
-    $("copyCreatedWsKeyBtn").addEventListener("click", function () {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText($("createdWsKeyVal").value).then(function () {
-          showToast("API Key copied", "ok");
-        });
-      }
-    });
+    $("copyCreatedWsIdBtn").onclick = () => controls.copyCredential($("createdWsIdVal"), "Workspace ID");
+    $("copyCreatedWsKeyBtn").onclick = () => controls.copyCredential($("createdWsKeyVal"), "Owner key");
+    $("revealOwnerKey").onclick = () => {
+      const key = $("createdWsKeyVal");
+      setKeyVisibility(key, $("revealOwnerKey"), key.type === "password");
+    };
     $("enterCreatedWsBtn").addEventListener("click", closeCreateWsModal);
 
-    $("switchWsForm").addEventListener("submit", function (evt) {
+    $("switchWsForm").addEventListener("submit", async function (evt) {
       evt.preventDefault();
-      var wsId = $("switchWsIdInput").value.trim();
-      var wsKey = $("switchWsKeyInput").value.trim();
-      if (!wsId || !wsKey) return;
-      fetch("/inbox/counts", {
-        headers: { "X-API-Key": wsKey, "X-Workspace-Id": wsId },
-      })
-        .then(function (res) {
-          if (!res.ok) throw new Error("Check your workspace ID and access key.");
-          return res.json();
-        })
-        .then(function (workspace) {
-          saveWorkspaceCredentials(wsId, wsKey, workspace.workspace_name);
-          closeSwitchWsModal();
-          showToast("Switched to " + state.workspaceName + (isReviewer() ? " as a reviewer" : ""), "ok");
-          reloadWorkspaceSession();
-        })
-        .catch(function (err) {
-          showToast(err.message, "err");
+      const wsId = $("switchWsIdInput").value.trim();
+      const wsKey = $("switchWsKeyInput").value.trim();
+      if (pendingLogin) return;
+      if (!validCredential(wsId) || !validCredential(wsKey)) {
+        $("switchWsKeyInput").value = "";
+        return showToast("Check your workspace ID and access key.", "err");
+      }
+      const attempt = pendingLogin = new AbortController();
+      $("switchWsSubmitBtn").disabled = $("switchWsIdInput").disabled = $("switchWsKeyInput").disabled = true;
+      try {
+        const res = await fetch("/inbox/counts", {
+          headers: { "X-API-Key": wsKey, "X-Workspace-Id": wsId },
+          cache: "no-store", redirect: "error", signal: attempt.signal,
         });
+        if (res.status === 401 || res.status === 403) throw new Error("Check your workspace ID and access key.");
+        if (!res.ok) throw new Error("Could not reach the workspace. Please try again.");
+        const workspace = await res.json();
+        if (attempt.signal.aborted) return;
+        if (typeof workspace.total_events !== "number") throw new Error("Could not verify the workspace.");
+        saveWorkspaceCredentials(wsId, wsKey, workspace.workspace_name);
+        closeSwitchWsModal();
+        reloadWorkspaceSession();
+        showToast("Switched to " + state.workspaceName + (isReviewer() ? " as a reviewer" : ""), "ok");
+      } catch (err) {
+        if (!attempt.signal.aborted) {
+          $("switchWsKeyInput").value = "";
+          showToast(err.message, "err");
+        }
+      } finally {
+        if (pendingLogin === attempt) cancelLogin();
+      }
     });
 
-    $("switchToSandboxBtn").addEventListener("click", function () {
-      saveWorkspaceCredentials("default", "", "Public Sandbox");
-      closeSwitchWsModal();
-      showToast("Returned to Public Sandbox", "ok");
-      reloadWorkspaceSession();
-    });
+    $("switchToSandboxBtn").addEventListener("click", () => signOut());
 
+    syncStatusOptions();
+    $("statusFilter").onchange = () => setStatusFilter($("statusFilter").value);
     document.querySelectorAll("#statusPillBar .filter-pill").forEach(function (pill) {
+      pill.setAttribute("aria-pressed", String(pill.dataset.status === state.statusFilter));
       pill.addEventListener("click", function () {
         setStatusFilter(pill.getAttribute("data-status"));
       });
@@ -2698,7 +2781,6 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       loadEvents();
     });
 
-    if (window.matchMedia("(max-width: 540px)").matches) $("searchInput").placeholder = "Search";
     $("fEndpoint").onchange = () => { $("fSource").value = "website_form"; };
     $("searchInput").addEventListener("input", function () {
       clearTimeout(state.searchTimer);
@@ -2716,6 +2798,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       if (row) {
         $("appShell").classList.add("reading");
         selectEvent(row.getAttribute("data-event-id"));
+      }
+    });
+    $("messageListPane").addEventListener("keydown", event => {
+      if (!event.ctrlKey && !event.metaKey && (event.key === "Enter" || event.key === " ") && event.target.matches(".message-row")) {
+        event.preventDefault();
+        event.target.click();
       }
     });
 
@@ -2808,10 +2896,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     });
 
     $("toggleKeyVisBtn").addEventListener("click", function () {
-      var inp = $("sApiKey");
-      var isPw = inp.type === "password";
-      inp.type = isPw ? "text" : "password";
-      $("toggleKeyVisBtn").textContent = isPw ? "Hide" : "Show";
+      setKeyVisibility($("sApiKey"), $("toggleKeyVisBtn"), $("sApiKey").type === "password");
     });
     $("settingsForm").addEventListener("submit", saveRuntimeSettings);
     $("testConnectionBtn").addEventListener("click", testRuntimeConnection);
@@ -2837,6 +2922,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       var mod = evt.metaKey || evt.ctrlKey;
 
       if (key === "Escape") {
+        if ($("appShell").classList.contains("menu-open")) {
+          $("closeNav").click();
+          return;
+        }
         $("shortcutsModal").hidden = true;
         $("rejectModal").hidden = true;
         $("kbNewModal").hidden = true;
@@ -2846,9 +2935,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         return;
       }
 
-      if (mod && key.toLowerCase() === "k") {
+      if ($("appShell").classList.contains("menu-open") || document.querySelector(".modal-backdrop:not([hidden])")) return;
+
+      if ((mod && key.toLowerCase() === "k") || (key === "/" && !mod && !evt.altKey && !isTypingEl(document.activeElement))) {
         evt.preventDefault();
         if (state.view !== "inbox" && state.view !== "all") setView("all");
+        $("appShell").classList.remove("reading");
         $("searchInput").focus();
         return;
       }
@@ -2873,10 +2965,6 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       if (key === "?") {
         evt.preventDefault();
         $("shortcutsModal").hidden = !$("shortcutsModal").hidden;
-      } else if (key === "/") {
-        evt.preventDefault();
-        if (state.view !== "inbox" && state.view !== "all") setView("all");
-        $("searchInput").focus();
       } else if (key === "j" || key === "J") {
         evt.preventDefault();
         stepMessage(1);

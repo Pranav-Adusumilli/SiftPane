@@ -100,11 +100,16 @@ def team_router(auth, limit):
     @router.delete("/team/{name}")
     def revoke(name: str, request: Request, ws: str = Depends(auth)):
         with request.app.state.repo.transaction() as run:
-            run("DELETE FROM team_members WHERE workspace_id=? AND name=?", (ws, name))
+            removed = run("DELETE FROM team_members WHERE workspace_id=? AND name=?", (ws, name)).rowcount
             run(
                 """UPDATE review_queue SET owner=NULL WHERE owner=? AND event_id IN
                 (SELECT event_id FROM events WHERE workspace_id=?)""",
                 ("reviewer/" + name, ws),
+            )
+        if removed:
+            # Wake idle streams so they recheck the key before the next inbox event.
+            request.app.state.broadcaster.publish(
+                "team_changed", workspace_id=ws, event_id="", status="updated"
             )
         return {"revoked": True}
 

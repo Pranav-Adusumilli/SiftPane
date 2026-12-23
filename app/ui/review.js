@@ -10,9 +10,11 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
     if (ev.status !== "needs_approval") return "";
     return '<div class="action-preview">' + (detail.action_options || []).map(item => {
       const checked = selected ? selected.includes(item.action) : true;
+      const destination = item.mode === "simulation" && item.action === "send_email_reply"
+        ? item.destination.replace(/^Simulation → /, "") : item.destination;
       return '<label><input type="checkbox" data-action="' + escape(item.action) + '"' +
-        (checked ? " checked" : "") + '> ' + escape(names[item.action] || item.action) + " · " +
-        escape(item.destination) + ' <strong>' + (item.mode === "live" ? "Live" : "Simulation") +
+        (checked ? " checked" : "") + '><span>' + escape(names[item.action] || item.action) + " · " +
+        escape(destination) + '</span><strong>' + (item.mode === "live" ? "Live" : "Simulation") +
         '</strong></label>';
     }).join("") + '<small>Only checked actions will run. Simulations send nothing.</small></div>';
   }
@@ -109,6 +111,7 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
   }
 
   async function copyCredential(field, label) {
+    if (!field.value) return;
     try {
       await navigator.clipboard.writeText(field.value);
       toast(label + " copied.", "ok");
@@ -201,7 +204,7 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
     } catch (error) { toast(error.message,"err"); }
     finally { $("createReviewerKey").disabled = false; }
   };
-  return {options,selectedActions,queue,bind,receipts,loadTeam,clearReviewerKey,reset(){
+  return {options,selectedActions,queue,bind,receipts,loadTeam,clearReviewerKey,copyCredential,reset(){
     choices.clear();
     clearReviewerKey();
     $("reviewerName").value = "";

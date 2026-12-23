@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
   <title>SiftPane — Inquiry inbox</title>
   <link rel="icon" type="image/svg+xml" sizes="any" href="/ui/favicon.svg?v=panes-1" />
   <link rel="stylesheet" href="/ui/styles.css" />
@@ -112,12 +112,16 @@
     <div class="main-column">
       <!-- Top Header Bar (56px) -->
       <header class="topbar">
-        <button type="button" class="mobile-only" aria-controls="navigation" aria-expanded="false" id="openNav">Menu</button>
-        <button type="button" class="mobile-only" id="backToList">Inbox</button>
+        <button type="button" class="mobile-only" aria-label="Menu" aria-controls="navigation" aria-expanded="false" id="openNav">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
+        </button>
+        <button type="button" id="backToList">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>Inbox
+        </button>
         <div id="pageCrumb" hidden>Workspace <span aria-hidden="true">/</span><span id="pageName"></span></div>
         <div class="global-search">
           <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <input id="searchInput" type="search" aria-label="Search messages or people" placeholder="Search messages or people" />
+          <input id="searchInput" type="search" autocomplete="off" aria-label="Search messages or people" placeholder="Search messages or people" />
           <span class="global-search-hints"><kbd class="shortcut-search-kbd">Ctrl+K</kbd><kbd>/</kbd></span>
         </div>
 
@@ -126,7 +130,7 @@
             <span class="dot dot-gray" id="workspaceIndicatorDot"></span>
             <span id="workspaceIndicatorLabel"><span id="workspaceIndicatorName">Workspace</span><span id="workspaceIndicatorRole"></span></span>
           </button>
-          <button type="button" id="refreshAllBtn" title="Refresh inbox">
+          <button type="button" id="refreshAllBtn" title="Refresh inbox" aria-label="Refresh">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             <span>Refresh</span>
           </button>
@@ -139,10 +143,10 @@
       <div class="sandbox-banner" id="sandboxBanner" hidden>
         <div class="sandbox-banner-text">
           <span id="demoCaption">This demo shows sample messages only.</span>
-          <button type="button" class="inline-link-btn" id="bannerCreateWsBtn">Create a private workspace</button>
+          <button type="button" class="inline-link-btn" id="bannerCreateWsBtn">Create workspace</button>
           <button type="button" class="inline-link-btn" id="bannerSwitchWsBtn">Switch workspace</button>
         </div>
-        <button type="button" class="btn-sm" id="dismissSandboxBannerBtn" title="Dismiss banner">&times;</button>
+        <button type="button" class="btn-sm" id="dismissSandboxBannerBtn" title="Dismiss banner" aria-label="Dismiss banner">&times;</button>
       </div>
 
       <!-- Workspace Root -->
@@ -150,6 +154,7 @@
         <!-- View 1: Inbox & All messages -->
         <section class="inbox-view" id="viewInbox">
           <div class="filter-bar">
+            <select id="statusFilter" aria-label="Message status"></select>
             <div class="filter-pills" id="statusPillBar">
               <button type="button" class="filter-pill active" data-status="needs_approval">To review <span class="pill-count" id="pillNeedsApproval">0</span></button>
               <button type="button" class="filter-pill" data-status="queued">In progress <span class="pill-count" id="pillQueued">0</span></button>
@@ -163,7 +168,7 @@
               <button id="prevPage" aria-label="Previous page" hidden>‹</button>
               <button id="nextPage" aria-label="Next page" hidden>›</button>
               <label for="intentFilter">Topic</label>
-              <select id="intentFilter">
+              <select id="intentFilter" aria-label="Topic">
                 <option value="">All topics</option>
                 <option value="client_project">Sales inquiry</option>
                 <option value="support_bug">Bug report</option>
@@ -262,7 +267,7 @@
                   </div>
                 </div>
                 <div class="card-body">
-                  <textarea class="kb-editor" id="kbEditorTextarea" aria-label="Document text" placeholder="Add a document to get started." disabled></textarea>
+                  <textarea class="kb-editor" id="kbEditorTextarea" autocomplete="off" aria-label="Document text" placeholder="Add a document to get started." disabled></textarea>
                 </div>
               </div>
             </div>
@@ -489,7 +494,7 @@
                   <li><strong>Choose when to go live</strong><p>Enable live email and save. Check the recipient and the Live label before approving a reply. Simulated actions never send email.</p></li></ol>
                 <p id="senderHost" class="demo-info">The server owner manages the default sender.</p>
                 <div id="senderCard" hidden>
-                  <form id="senderForm" class="setup-fields">
+                  <form id="senderForm" class="setup-fields" autocomplete="off">
                     <p id="senderStatus"></p>
                     <div class="field mt-12">
                       <label for="senderEmail">Verified sender address</label>
@@ -761,9 +766,9 @@
     <div class="modal-card" role="dialog" aria-label="Reject Inquiry">
       <div class="modal-head">
         <h3>Reject Inquiry</h3>
-        <button type="button" class="btn-sm" id="rejectCancelBtn">Esc</button>
+        <button type="button" class="btn-sm" id="rejectCancelBtn">Close</button>
       </div>
-      <form class="modal-body" id="rejectForm">
+      <form class="modal-body" id="rejectForm" autocomplete="off">
         <div class="field">
           <label for="rejectReasonInput">Why are you rejecting this draft?</label>
           <input id="rejectReasonInput" placeholder="For example, the customer already received a reply" required />
@@ -782,9 +787,9 @@
     <div class="modal-card" role="dialog" aria-label="New KB Document">
       <div class="modal-head">
         <h3>New Knowledge base Document</h3>
-        <button type="button" class="btn-sm" id="kbNewCancelBtn">Esc</button>
+        <button type="button" class="btn-sm" id="kbNewCancelBtn">Close</button>
       </div>
-      <form class="modal-body" id="kbNewForm">
+      <form class="modal-body" id="kbNewForm" autocomplete="off">
         <div class="field">
           <label for="kbNewFilename">Document title</label>
           <input id="kbNewFilename" placeholder="Shipping and returns" required />
@@ -806,11 +811,11 @@
     <div class="modal-card" role="dialog" aria-label="Create Private Workspace">
       <div class="modal-head">
         <h3>Create Private Workspace</h3>
-        <button type="button" class="btn-sm" id="createWsCloseBtn">Esc</button>
+        <button type="button" class="btn-sm" id="createWsCloseBtn">Close</button>
       </div>
       <div class="modal-body">
         <form id="createWsForm" autocomplete="off">
-          <p>Get your own inbox for tests and real inquiries. Only people with workspace access can read it. Save your ID and key to open it on another device.</p>
+          <p>Get your own inbox for tests and real inquiries. Save your workspace ID and key so you can sign in again after closing this tab.</p>
           <div class="field">
             <label for="createWsNameInput">Workspace Name</label>
             <input id="createWsNameInput" name="siftpane_new_ws_name" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Harbor Studio" maxlength="120" required />
@@ -823,19 +828,20 @@
 
         <div id="createWsResultBox" hidden>
           <div class="alert-banner warn mb-10">
-            <strong>Save this key now &mdash; it won&rsquo;t be shown again.</strong>
+            <strong>Save both the ID and key now.</strong> You’ll need them when you open a new tab. This key is shown only once.
           </div>
           <div class="field">
-            <label>Workspace ID</label>
-            <div class="inline-copy-row">
-              <input id="createdWsIdVal" class="mono" readonly />
+            <label for="createdWsIdVal">Workspace ID</label>
+            <div class="credential-row">
+              <input id="createdWsIdVal" class="mono" autocomplete="off" readonly />
               <button type="button" class="btn-sm" id="copyCreatedWsIdBtn">Copy</button>
             </div>
           </div>
           <div class="field">
-            <label>Workspace access key</label>
-            <div class="inline-copy-row">
-              <input id="createdWsKeyVal" class="mono" readonly />
+            <label for="createdWsKeyVal">Owner key</label>
+            <div class="credential-row">
+              <input id="createdWsKeyVal" type="password" class="mono" readonly autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" />
+              <button type="button" id="revealOwnerKey" aria-controls="createdWsKeyVal">Show</button>
               <button type="button" class="btn-sm" id="copyCreatedWsKeyBtn">Copy</button>
             </div>
           </div>
@@ -852,12 +858,12 @@
     <div class="modal-card" role="dialog" aria-label="Switch Workspace">
       <div class="modal-head">
         <h3>Switch Workspace</h3>
-        <button type="button" class="btn-sm" id="switchWsCloseBtn">Esc</button>
+        <button type="button" class="btn-sm" id="switchWsCloseBtn">Close</button>
       </div>
       <div class="modal-body">
         <form id="switchWsForm" autocomplete="off">
           <button type="button" id="startWorkspace" class="inline-link-btn">Create a private workspace</button>
-          <p>Enter the workspace ID and your owner or reviewer key. Switching replaces the current key in this browser. Save it first if you’ll need it again.</p>
+          <p>Enter your workspace ID and owner or reviewer key. You stay signed in through a refresh. Closing this tab or switching workspaces ends this session.</p>
           <div class="field">
             <label for="switchWsIdInput">Workspace ID</label>
             <input id="switchWsIdInput" name="siftpane_tenant_ref" type="text" class="mono" placeholder="ws_..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
@@ -867,8 +873,8 @@
             <input id="switchWsKeyInput" name="siftpane_tenant_token" type="password" class="mono" placeholder="Owner or reviewer key" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
           </div>
           <div class="composer-actions actions-between mt-10">
-            <button type="button" id="switchToSandboxBtn">Return to demo</button>
-            <button type="submit" class="btn-cta">Connect Workspace</button>
+            <button type="button" id="switchToSandboxBtn" title="Sign out and return to the demo">Sign out</button>
+            <button type="submit" class="btn-cta" id="switchWsSubmitBtn">Connect Workspace</button>
           </div>
         </form>
       </div>
@@ -880,7 +886,7 @@
     <div class="modal-card" role="dialog" aria-label="Keyboard Shortcuts">
       <div class="modal-head">
         <h3>Keyboard Shortcuts</h3>
-        <button type="button" class="btn-sm" id="shortcutsCloseBtn">Esc</button>
+        <button type="button" class="btn-sm" id="shortcutsCloseBtn">Close</button>
       </div>
       <div class="modal-body">
         <div class="shortcut-row"><span>Focus global search</span><span><kbd class="shortcut-search-kbd">Ctrl+K</kbd> or <kbd>/</kbd></span></div>

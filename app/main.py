@@ -1023,7 +1023,8 @@ def create_app(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Request-ID",secrets.token_hex(12))
         if (request.headers.get("X-API-Key") or request.headers.get("Authorization")
-                or request.url.path.startswith("/team") or getattr(request.state, "sandbox_readonly", False)):
+                or request.url.path == "/workspaces" or request.url.path.startswith("/team")
+                or getattr(request.state, "sandbox_readonly", False)):
             response.headers["Cache-Control"] = "no-store"
         if request.url.path == "/widget/demo":
             response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")

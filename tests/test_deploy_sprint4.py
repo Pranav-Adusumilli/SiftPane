@@ -351,6 +351,7 @@ def test_public_sandbox_readonly_and_workspace_signup_flags(tmp_path: Path) -> N
     with TestClient(app_signup) as client:
         ws_res = client.post("/workspaces", json={"name": "Public Signup Corp"})
         assert ws_res.status_code == 201
+        assert ws_res.headers["cache-control"] == "no-store"
         ws_data = ws_res.json()
         assert ws_data["workspace_id"].startswith("ws_")
         assert ws_data["api_key"].startswith("sp_live_")

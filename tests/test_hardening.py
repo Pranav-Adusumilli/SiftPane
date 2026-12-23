@@ -293,7 +293,7 @@ def test_revoking_key_closes_open_reviewer_stream_before_next_event(repo, tmp_pa
             assert "first" in await asyncio.wait_for(anext(stream), 1)
             assert client.delete("/team/Reviewer", headers=headers).is_success
             assert issue() != reviewer
-            bus.publish("event_updated", event_id="second", status="queued")
+            # No further inbox activity should be required to wake a revoked stream.
             with pytest.raises(StopAsyncIteration):
                 await asyncio.wait_for(anext(stream), 1)
             assert bus.subscriber_count == 0

@@ -1,7 +1,12 @@
 (function () {
   "use strict";
 
+  // Open inbox always starts in the demo, including after an upgrade from persistent sign-in.
+  try { sessionStorage.removeItem("siftpane_workspace"); } catch (_e) { /* Storage disabled. */ }
   try {
+    localStorage.removeItem("siftpane_ws_key");
+    localStorage.removeItem("siftpane_ws_id");
+    localStorage.removeItem("siftpane_ws_name");
     var saved = localStorage.getItem("siftpane_theme");
     if (saved === "dark") {
       document.documentElement.setAttribute("data-theme", "dark");

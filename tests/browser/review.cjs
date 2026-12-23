@@ -57,10 +57,36 @@ const rows = ['Alpha','Bravo','Charlie'].map((name, i)=>({review_version:"rev"+i
  await page.locator('#detailApproveBtn').scrollIntoViewIfNeeded();
 
  assert.equal(await page.locator('body').evaluate(el=>el.scrollWidth),390);
+ // Opening a message, rotating and going back must keep the same draft and filters.
+ const editor=page.locator('#composerTextarea');
+ assert.ok((await editor.boundingBox()).height>=176);
+ assert.ok(await editor.evaluate(el=>parseFloat(getComputedStyle(el).fontSize)>=16));
+ await page.setViewportSize({width:844,height:390});
+ assert.equal(await editor.inputValue(),'Alpha edited');
+ assert.ok(await page.locator('#backToList').isVisible());
+ await page.locator('#backToList').click();
+ assert.ok(await page.locator('#detailPane').isHidden());
+ await page.keyboard.press('Control+Enter');
+ assert.equal(sent.length,1);
+ await page.setViewportSize({width:320,height:568});
+ const status=page.locator('#statusFilter');
+ assert.equal(await status.locator('option:checked').textContent(),'To review (3)');
+ assert.equal((await status.boundingBox()).y,(await page.locator('#intentFilter').boundingBox()).y);
+ await status.selectOption('');
+ assert.equal(await page.locator('#statusPillBar .active').getAttribute('data-status'),'');
+ assert.ok(await page.locator('.main-column').evaluate(el=>el.scrollWidth<=el.clientWidth));
+ await page.locator('#openNav').click();
+ assert.equal(await page.locator('#openNav').getAttribute('aria-expanded'),'true');
+ await page.setViewportSize({width:1280,height:800});
+ await page.waitForFunction(()=>!document.querySelector('.main-column').inert);
+ assert.ok(await status.isHidden());
+ await page.locator('#statusPillBar [data-status="needs_approval"]').click();
+ assert.equal(await status.inputValue(),'needs_approval');
+ await page.setViewportSize({width:390,height:844});
  assert.deepEqual(errors,[]);
  assert.equal(styleMessages,0);
  assert.equal(otherErrors,0);
- console.log('mobile viewport width 390, document width',await page.locator('body').evaluate(el=>el.scrollWidth),'other console errors',otherErrors);
+ console.log('Phone layout, rotation, navigation and filter checks passed');
  // A revoked authenticated session must not start a reconnect loop.
  let revokedCalls=0;
  await page.route('**/events/stream', route=>{
@@ -69,14 +95,15 @@ const rows = ['Alpha','Bravo','Charlie'].map((name, i)=>({review_version:"rev"+i
   return route.fulfill({status:401,json:{detail:'Invalid reviewer key'}});
  });
  await page.evaluate(()=>{
-  localStorage.setItem('siftpane_ws_id','ws_0123456789abcdef');
-  localStorage.setItem('siftpane_ws_key','sp_review_revoked');
+  sessionStorage.setItem('siftpane_workspace', JSON.stringify({id:'ws_0123456789abcdef',key:'sp_review_revoked'}));
  });
  await page.setViewportSize({width:1440,height:900});
  await page.reload({waitUntil:'domcontentloaded'});
- await page.getByText('Check workspace key',{exact:true}).waitFor();
+ await page.getByText(/Workspace access ended/).waitFor();
+ assert.equal(await page.textContent('#workspaceIndicatorLabel'),'Default workspace');
  await page.waitForTimeout(2800);
  assert.equal(revokedCalls,1);
+ assert.ok(await page.evaluate(()=>!sessionStorage.getItem('siftpane_workspace')));
  assert.deepEqual(errors,[]);
  console.log('revoked reviewer stream requests',revokedCalls);
  } finally {await browser.close()}
