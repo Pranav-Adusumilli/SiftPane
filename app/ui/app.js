@@ -309,7 +309,7 @@
   };
 
   function providerName(name) {
-    if (!name || name === "deterministic_fallback" || name === "fallback") return "Built-in rules";
+    if (!name || name === "deterministic_fallback" || name === "fallback") return "Standard";
     return name.split(":").slice(1).join(":") || name.replaceAll("_", " ");
   }
 
@@ -390,7 +390,8 @@
       const mode = event.target.closest("[data-mode]")?.dataset.mode;
       if (!mode || mode === state.mode) return;
       if (mode === "external") {
-        if (state.savedOptions && state.savedOptions.llm_provider !== "fallback") {
+        if (state.savedOptions && state.savedOptions.llm_provider !== "fallback" &&
+            state.savedOptions.active_triage_provider !== "deterministic_fallback") {
           fillOptions(state.savedOptions);
         } else {
           $("sPreset").value = "openai";
@@ -433,7 +434,10 @@
     $("workspaceIndicatorDot").className = isDefault ? "dot dot-gray" : "dot dot-green";
     $("workspaceIndicatorLabel").textContent = isDefault
       ? "Public Sandbox"
-      : (state.workspaceName || state.workspaceId);
+      : (isReviewer() ? "Reviewer · " : "") + (state.workspaceName || state.workspaceId);
+    $("workspaceIndicatorBtn").title = isReviewer()
+      ? "Reviewer access to " + state.workspaceId + " · Switch workspace"
+      : "Manage or switch workspace";
     $("appShell").classList.toggle("reviewer", isReviewer());
     applyWorkspaceAccess();
     refreshWidgetSnippet();
@@ -627,7 +631,6 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("kbActiveFilename").textContent = "Select a document";
     $("kbNewForm").reset();
     $("rejectForm").reset();
-    $("reviewerName").value = "";
     $("qualityResult").replaceChildren();
     ["detailContainer", "analyticsKpiGrid", "statusSvgChart", "intentSvgChart", "reportDetails",
       "dlqTableBody", "ghErrorBanner", "gmErrorBanner", "settingsMaskBadge", "settingsActiveProvider",
@@ -726,6 +729,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
   /* Navigation & View Switching */
   function setView(viewName) {
     if (isReviewer() && !["inbox","all","analytics"].includes(viewName)) return;
+    if (state.view === "settings" && viewName !== "settings") controls.clearReviewerKey();
     toggleMenu(false);
     $("appShell").classList.remove("reading");
     state.view = viewName;
@@ -2128,12 +2132,14 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     const saved = state.savedOptions || {};
     const same = saved.llm_provider === $("sProvider").value && saved.llm_base_url === $("sBaseUrl").value;
     const hasKey = saved.api_key_configured || saved.anthropic_key_configured || saved.gemini_key_configured;
+    $("providerKeyState").hidden = !hasKey;
+    $("draftActions").hidden = !external && !hasKey && saved.llm_provider === "fallback";
     $("keyHint").textContent = same && hasKey
       ? "Leave blank to keep the saved key. Enter a new key to replace it."
       : "Use a provider key here. Your SiftPane workspace key is for signing in.";
     $("removeKeyOption").hidden = !hasKey || state.sandboxReadonly;
     $("modeFootnote").textContent = !external && hasKey
-      ? "Saving built-in rules disconnects the provider and removes its key."
+      ? "Saving Standard mode disconnects your AI provider and removes its key."
       : "Changes apply to future messages.";
   }
 
@@ -2211,7 +2217,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     evt.preventDefault();
     if (state.sandboxReadonly || !state.savedOptions) return;
     const local = state.mode === "local";
-    if (local && !$("removeKeyOption").hidden && !confirm("Switch to built-in rules and remove the stored provider key?")) return;
+    if (local && !$("removeKeyOption").hidden && !confirm("Switch to Standard mode and remove the saved AI provider key?")) return;
     const payload = local ? {llm_provider:"fallback", clear_api_key:true} : modelPayload();
     if (!payload) return;
     $("saveSettingsBtn").disabled = true;
@@ -2646,10 +2652,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         headers: { "X-API-Key": wsKey, "X-Workspace-Id": wsId },
       })
         .then(function (res) {
-          if (!res.ok) throw new Error("Invalid workspace ID or API key");
+          if (!res.ok) throw new Error("Check your workspace ID and access key.");
           saveWorkspaceCredentials(wsId, wsKey, wsId);
           closeSwitchWsModal();
-          showToast("Switched to workspace " + wsId, "ok");
+          showToast(isReviewer() ? "Signed in as a reviewer." : "Switched to workspace " + wsId, "ok");
           reloadWorkspaceSession();
         })
         .catch(function (err) {

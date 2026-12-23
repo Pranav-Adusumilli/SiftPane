@@ -120,7 +120,9 @@ const assert = require("node:assert/strict");
     await p.locator("#qualityResult strong").waitFor({timeout:10000});
     assert.match(await p.innerText("#qualityResult strong"), /^30 of 30 examples/);
     await view("settings");
-    await p.locator("#saveSettingsBtn:enabled").waitFor();
+    await p.locator("#saveSettingsBtn:enabled").waitFor({state:"attached"});
+    assert.equal(await p.innerText("#settingsActiveProvider"), "In use · Standard");
+    assert.equal(await p.innerText("[data-mode=local]"), "Standard");
     await click("[data-mode=external]");
     await p.selectOption("#sPreset","groq");
     await p.fill("#sApiKey","dummy-test-key");
@@ -136,7 +138,57 @@ const assert = require("node:assert/strict");
     await click("[data-mode=local]");
     assert.equal(await p.inputValue("#sApiKey"),"");
     await p.locator("#localHelp").waitFor();
-    console.log("Provider setup with mocked external test, built-in rules selected");
+    console.log("Provider setup with mocked external test, Standard mode selected");
+
+    // Reviewer credentials are shown once to the owner and only authorize the review workflow.
+    await p.fill("#reviewerName","Alex Lane");
+    await click("#createReviewerKey");
+    await p.locator("#reviewerCredentials").waitFor();
+    const workspaceId = await p.inputValue("#reviewerWorkspaceId");
+    const reviewerKey = await p.inputValue("#reviewerKey");
+    assert.ok(workspaceId.startsWith("ws_") && reviewerKey.startsWith("sp_review_"));
+    assert.equal(await p.getAttribute("#reviewerKey","type"), "password");
+    assert.ok(!((await p.innerText("#teamCard")).includes(reviewerKey)));
+    // Keep the test credentials off the system clipboard.
+    await p.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+      configurable: true, value: { async writeText(value) { window.testCopy = value; } }
+    }));
+    await click("#copyReviewerId");
+    assert.ok(await p.evaluate(() => window.testCopy) === workspaceId);
+    await click("#copyReviewerKey");
+    assert.ok(await p.evaluate(() => window.testCopy) === reviewerKey);
+    await p.evaluate(() => { delete window.testCopy; });
+    assert.equal(await p.getAttribute("#reviewerKey","type"), "password");
+    await click("#revealReviewerKey");
+    assert.equal(await p.getAttribute("#reviewerKey","type"), "text");
+    await click("#revealReviewerKey");
+    await p.setViewportSize({width:360,height:800});
+    assert.ok(await p.locator("#reviewerCredentials").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await p.setViewportSize({width:1280,height:800});
+    await click("#dismissReviewerKey");
+    assert.ok(!(await p.inputValue("#reviewerKey")));
+    await other.click("#workspaceIndicatorBtn");
+    await other.click("#switchWsIdInput");
+    await other.fill("#switchWsIdInput",workspaceId);
+    await other.click("#switchWsKeyInput");
+    await other.fill("#switchWsKeyInput",reviewerKey);
+    await other.click("#switchWsForm button[type=submit]");
+    await other.locator("#workspaceIndicatorLabel").filter({hasText:"Reviewer"}).waitFor({timeout:6500});
+    await other.locator(".message-row").first().waitFor({timeout:6500});
+    for (const panel of ["kb", "widget", "settings"]) {
+      assert.ok(await other.locator('[data-view="' + panel + '"]').isHidden());
+    }
+    const headers = {"X-Workspace-Id":workspaceId,"X-API-Key":reviewerKey};
+    const getAsReviewer = path => other.request.get(new URL(path,url).href,{headers});
+    assert.equal((await getAsReviewer("/metrics")).status(),200);
+    for (const path of ["/team", "/settings/runtime", "/connectors", "/knowledge-base/docs"]) {
+      assert.equal((await getAsReviewer(path)).status(),403);
+    }
+    p.once("dialog", dialog => dialog.accept());
+    await click("#memberList .revoke-reviewer");
+    await p.locator("#memberList li").waitFor({state:"detached"});
+    assert.equal((await getAsReviewer("/inbox/counts")).status(),401);
+    console.log("Reviewer sign-in, role limits, one-time key and revocation passed");
 
     await click("#workspaceIndicatorBtn");
     await click("#switchToSandboxBtn");

@@ -594,7 +594,7 @@
                 <h2>Drafting quality check</h2>
                 <button type="button" id="analyticsRunEvalBtn">Run sample check</button>
               </div>
-              <p>Checks the built-in rules against a fixed set of example messages. It uses no customer data or paid AI calls. The results describe this check only.</p>
+              <p>Tests Standard mode on a fixed set of sample messages and documents. This check uses no customer data or external AI provider.</p>
               <div id="qualityResult" aria-live="polite"></div>
             </div>
             <details class="card report-card advanced"><summary>Delivery, processing time and costs</summary>
@@ -618,12 +618,11 @@
                 <form id="settingsForm" autocomplete="off">
                   <p class="demo-info" id="settingsDemo" hidden>Preview your options here. <button type="button" class="inline-link-btn" data-create>Create a private workspace</button> before entering a key.</p>
                   <div class="choice-bar" role="group" aria-label="Drafting method" id="draftMode">
-                    <button type="button" data-mode="local">Built-in rules</button>
-                    <button type="button" data-mode="external">Use my AI provider</button>
+                    <button type="button" data-mode="local">Standard</button>
+                    <button type="button" data-mode="external">AI provider</button>
                   </div>
                   <div id="localHelp" class="method-copy">
-                    <strong>Start without an API key</strong>
-                    <p>Rules sort inquiries and suggest replies using message details and matching documents. No text goes to an AI service and there are no model fees.</p>
+                    <p>SiftPane sorts messages using keywords and prepares replies from templates and matching knowledge base entries. No AI service, API key or model fees are required.</p>
                   </div>
                   <div id="externalFields" hidden>
                     <p class="method-copy">An API key lets SiftPane use your AI account. Your provider receives message details and relevant context, and may charge for usage. You still approve every reply.</p>
@@ -661,7 +660,7 @@
                       <div class="grid-2">
                         <div class="field"><label for="sProvider">Request format</label>
                           <select id="sProvider">
-                            <option value="fallback" hidden>Built-in rules</option>
+                            <option value="fallback" hidden>Standard</option>
                             <option value="openai_compatible">OpenAI compatible</option>
                             <option value="anthropic">Anthropic</option>
                             <option value="gemini">Gemini</option>
@@ -690,11 +689,11 @@
                       <p class="helper-hint">Only change the server address if you trust it with your key. Reasoning effort applies to compatible models.</p>
                     </details>
                   </div>
-                  <div class="key-state">
+                  <div class="key-state" id="providerKeyState" hidden>
                     <span id="settingsMaskBadge">No key saved</span>
                     <label class="check-inline" id="removeKeyOption" hidden><input type="checkbox" id="sClearKey">Remove saved key</label>
                   </div>
-                  <div class="form-footer-row">
+                  <div class="form-footer-row" id="draftActions">
                     <p id="modeFootnote" class="helper-hint">Changes apply to future messages.</p>
                     <div class="composer-actions">
                       <button type="button" id="testConnectionBtn">Test connection</button>
@@ -705,15 +704,52 @@
                 <div class="alert-banner mt-14 mb-0" id="settingsTestBanner" role="status" hidden></div>
               </div>
             </div>
-            <div class="card" id="teamCard" hidden>
-              <h2>Reviewers</h2>
-              <p>Give each teammate a separate reviewer key. They can read, assign and approve messages. Share the workspace ID and their key privately. They enter both under Switch workspace.</p>
-              <form class="queue-form" id="inviteForm">
-                <label>Reviewer name <input id="reviewerName" maxlength="48" required></label>
-                <button>Create key</button>
-              </form>
-              <output id="reviewerKey"></output><div class="queue-form" id="memberList"></div>
-            </div>
+            <section class="card" id="teamCard" aria-labelledby="reviewAccessTitle" hidden>
+              <div class="card-head">
+                <h2 class="card-title" id="reviewAccessTitle">Reviewer access</h2>
+                <span class="source-state" id="reviewerCount"></span>
+              </div>
+              <div class="card-body">
+                <dl class="role-summary">
+                  <div>
+                    <dt>Reviewers</dt>
+                    <dd>Read all messages in this workspace, claim work, edit drafts, approve or reject replies and view analytics. Approving a live action can send a reply.</dd>
+                  </div>
+                  <div>
+                    <dt>Owner only</dt>
+                    <dd>Manage reviewer keys, connections, knowledge base documents and drafting settings.</dd>
+                  </div>
+                </dl>
+                <form id="inviteForm" autocomplete="off">
+                  <div class="field">
+                    <label for="reviewerName">Reviewer name</label>
+                    <input id="reviewerName" maxlength="48" required placeholder="Teammate’s name" aria-describedby="reviewerNameHelp">
+                  </div>
+                  <button type="submit" id="createReviewerKey" class="btn-cta">Create reviewer key</button>
+                </form>
+                <p id="reviewerNameHelp" class="helper-hint">Give each teammate their own key so you can revoke access individually.</p>
+                <section id="reviewerCredentials" aria-labelledby="reviewerKeyTitle" hidden>
+                  <h3 id="reviewerKeyTitle" tabindex="-1">Key created for <span id="newReviewer"></span></h3>
+                  <p>Copy this key now. You won’t be able to view it again after you close this panel or leave Settings.</p>
+                  <label for="reviewerWorkspaceId">Workspace ID</label>
+                  <div class="credential-row">
+                    <input id="reviewerWorkspaceId" class="mono" readonly autocomplete="off" spellcheck="false">
+                    <button type="button" id="copyReviewerId" aria-label="Copy workspace ID">Copy</button>
+                  </div>
+                  <label for="reviewerKey">Reviewer key</label>
+                  <div class="credential-row">
+                    <input id="reviewerKey" class="mono" type="password" readonly autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true">
+                    <button type="button" id="revealReviewerKey" aria-controls="reviewerKey" aria-label="Show reviewer key">Show</button>
+                    <button type="button" id="copyReviewerKey" aria-label="Copy reviewer key">Copy</button>
+                  </div>
+                  <div class="credentials-footer">
+                    <p>Share both privately. Your teammate enters them under <strong>Switch workspace</strong>. Keep your owner key private.</p>
+                    <button type="button" class="btn-cta" id="dismissReviewerKey">Done</button>
+                  </div>
+                </section>
+                <ul id="memberList" aria-label="Active reviewers"></ul>
+              </div>
+            </section>
           </div>
         </section>
       </main>
@@ -821,14 +857,14 @@
       <div class="modal-body">
         <form id="switchWsForm" autocomplete="off">
           <button type="button" id="startWorkspace" class="inline-link-btn">Create a private workspace</button>
-          <p>Use your workspace ID and access key. This browser remembers them until you switch workspaces or return to the demo.</p>
+          <p>Enter the workspace ID and your owner or reviewer key. Switching replaces the current key in this browser. Save it first if you’ll need it again.</p>
           <div class="field">
             <label for="switchWsIdInput">Workspace ID</label>
             <input id="switchWsIdInput" name="siftpane_tenant_ref" type="text" class="mono" placeholder="ws_..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
           </div>
           <div class="field">
             <label for="switchWsKeyInput">Workspace access key</label>
-            <input id="switchWsKeyInput" name="siftpane_tenant_token" type="password" class="mono" placeholder="sp_live_..." autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
+            <input id="switchWsKeyInput" name="siftpane_tenant_token" type="password" class="mono" placeholder="Owner or reviewer key" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
           </div>
           <div class="composer-actions actions-between mt-10">
             <button type="button" id="switchToSandboxBtn">Return to demo</button>

@@ -2010,8 +2010,7 @@ pre.json-pre {
 .action-preview input { width:auto; }
 .action-preview label, .queue-form label { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .action-preview small { color:var(--ink-secondary); }
-.action-preview, #reviewerKey, .detail-subject, .sub-card { overflow-wrap:anywhere; }
-#teamCard { margin-bottom:20px; padding:16px; }
+.action-preview, .detail-subject, .sub-card { overflow-wrap:anywhere; }
 .reviewer :is([data-view="settings"],[data-view="kb"],[data-view="widget"],[data-view="dlq"],
               .sidebar-cta-wrap,#listSendTestBtn,#analyticsRunEvalBtn) { display:none; }
 .mobile-only { display:none; }
@@ -2131,9 +2130,8 @@ summary::-webkit-details-marker { display: none; }
 .composer-card:focus-within { border-color: var(--border-strong); }
 .composer-textarea:focus { box-shadow: none; }
 #viewDlq .card { overflow-x: auto; }
-#teamCard { margin-top: 24px; padding: 20px; }
-#teamCard h2, .report-card h2, .group-label { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: -.018em; }
-#teamCard .queue-form, #senderForm .queue-form { padding: 12px 0 0; }
+.report-card h2, .group-label { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: -.018em; }
+#senderForm .queue-form { padding: 12px 0 0; }
 #teamCard p, .modal-body p, .helper-hint, .method-copy, .report-card > p, .advanced p {
   color: var(--ink-secondary);
   line-height: 1.6;
@@ -2224,12 +2222,63 @@ summary::-webkit-details-marker { display: none; }
 .method-copy { margin: 0 0 20px; font-size: 14px; }
 .method-copy strong { color: var(--ink); }
 .method-copy p { margin: 5px 0; }
+#localHelp, #localHelp p { margin: 0; }
 #externalFields .field.mt-12 { margin-top: 18px; }
 #modelAdvanced .field.mt-12 { margin: 0; }
 #modelAdvanced .grid-2 { margin-top: 12px; }
 .key-state { border-top: 1px solid var(--border); padding: 16px 0; margin-top: 20px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; color: var(--ink-secondary); font-size: 13px; }
 #settingsDemo { margin-bottom: 0; }
 .demo #settingsForm .form-footer-row, .demo .key-state { display: none; }
+
+/* Reviewer access */
+#teamCard p, .role-summary, .role-summary dd, #memberList { margin: 0; }
+.role-summary { display: grid; gap: 12px; font-size: 13.5px; line-height: 1.55; }
+.role-summary div { display: grid; grid-template-columns: 100px 1fr; gap: 8px; }
+.role-summary dt, #memberList strong { font-weight: 600; }
+.role-summary dd { color: var(--ink-secondary); }
+#inviteForm {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 12px;
+  margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border);
+}
+#inviteForm input, #createReviewerKey { height: 40px; }
+#teamCard #reviewerNameHelp { margin-top: 8px; font-size: 12.5px; }
+#reviewerCredentials {
+  margin-top: 20px; padding: 18px; background: var(--surface-subtle);
+  border: 1px solid var(--border); border-radius: 9px;
+}
+#reviewerKeyTitle {
+  margin: 0 0 6px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere;
+  scroll-margin-block: 24px;
+}
+#reviewerCredentials label { display: block; margin: 16px 0 6px; font-size: 13px; font-weight: 500; }
+.credential-row {
+  display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 8px;
+  background: var(--surface); border: 1px solid var(--border-strong);
+}
+.credential-row input {
+  flex: 1 1 0; min-width: 0; font-size: 13px; padding: 6px 8px;
+  background: transparent; border: none; text-overflow: ellipsis;
+}
+.credential-row button { font-size: 12px; padding: 7px 10px; flex-shrink: 0; }
+.credential-row button:first-of-type:not(:last-child) { border-color: transparent; color: var(--ink-secondary); }
+.credentials-footer { display: flex; gap: 18px; align-items: center; margin-top: 16px; }
+.credentials-footer strong { color: var(--ink); font-weight: 500; }
+#memberList { padding: 0; list-style: none; }
+#memberList:not(:empty) { margin-top: 18px; }
+#memberList li {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 0; border-top: 1px solid var(--border); font-size: 14px;
+}
+#memberList strong { overflow-wrap: anywhere; }
+#memberList li:last-child { padding-bottom: 0; }
+.revoke-reviewer:hover:not(:disabled) { color: var(--crimson); border-color: currentColor; }
+@media (max-width: 540px) {
+  .role-summary div, #inviteForm { grid-template-columns: 1fr; }
+  .role-summary div { gap: 2px; }
+  #reviewerCredentials { padding: 12px; margin-inline: -5px; }
+  .credential-row button { padding: 8px; }
+  .credentials-footer { flex-direction: column; align-items: stretch; gap: 12px; }
+}
 
 /* Reporting */
 .kpi-card + .kpi-card { border-left: 1px solid var(--border); border-radius: 0; }

@@ -55,7 +55,7 @@ def test_landing_page_app_route_and_strict_csp(tmp_path: Path) -> None:
         assert "Connect an inbox or form" in html
         assert "Add your answers" in html
         assert "Review before sending" in html
-        assert "Use built-in rules or connect your own AI account" in html
+        assert "Start in Standard mode without AI or connect your own AI account" in html
         assert "contact button" in html and "Gmail" in html and "GitHub" in html
         icon = re.search(r'<link rel="icon"[^>]+href="(/ui/favicon\.svg\?v=[\w-]+)"', html)
         assert icon
