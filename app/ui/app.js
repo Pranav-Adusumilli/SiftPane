@@ -285,7 +285,7 @@
   function saveWorkspaceCredentials(wsId, apiKey, name) {
     state.workspaceId = wsId || "default";
     state.workspaceApiKey = apiKey || "";
-    state.workspaceName = name || (state.workspaceId === "default" ? "Public Sandbox" : state.workspaceId);
+    state.workspaceName = name || "Workspace";
     try {
       if (state.workspaceId === "default") {
         localStorage.removeItem("siftpane_ws_id");
@@ -349,6 +349,7 @@
 
   function applyWorkspaceAccess() {
     const demo = state.sandboxReadonly;
+    updateWorkspaceLabel();
     $("appShell").classList.toggle("demo", demo);
     $("sampleExample").hidden = !demo;
     $("duplicateLastBtn").hidden = demo;
@@ -370,7 +371,6 @@
     $("setupPrivate").hidden = !demo || !["gmail","github","sender"].includes(state.source);
     $("detailSendTestBtn").hidden = demo || isReviewer();
     if (state.workspaceId === "default") {
-      $("workspaceIndicatorLabel").textContent = demo ? "Public demo" : "Default workspace";
       $("demoCaption").textContent = demo ? "Sample messages only. Test in your own inbox." :
         "Shared inbox. People with access can see messages here.";
     }
@@ -421,6 +421,16 @@
     };
   }
 
+  function updateWorkspaceLabel() {
+    const name = state.workspaceId === "default"
+      ? (state.sandboxReadonly ? "Public demo" : "Default workspace")
+      : (state.workspaceName || "Workspace");
+    const role = isReviewer() ? " · Reviewer" : "";
+    $("workspaceIndicatorName").textContent = name;
+    $("workspaceIndicatorRole").textContent = role;
+    $("workspaceIndicatorBtn").title = name + role + " · Switch workspace";
+  }
+
   function updateWorkspaceUiChrome() {
     var isDefault = !state.workspaceApiKey && state.workspaceId === "default";
     var bannerDismissed = false;
@@ -432,12 +442,6 @@
     state.sandboxReadonly = isDefault && document.body.dataset.demo === "true";
     $("sandboxBanner").hidden = !isDefault || bannerDismissed;
     $("workspaceIndicatorDot").className = isDefault ? "dot dot-gray" : "dot dot-green";
-    $("workspaceIndicatorLabel").textContent = isDefault
-      ? "Public Sandbox"
-      : (isReviewer() ? "Reviewer · " : "") + (state.workspaceName || state.workspaceId);
-    $("workspaceIndicatorBtn").title = isReviewer()
-      ? "Reviewer access to " + state.workspaceId + " · Switch workspace"
-      : "Manage or switch workspace";
     $("appShell").classList.toggle("reviewer", isReviewer());
     applyWorkspaceAccess();
     refreshWidgetSnippet();
@@ -597,7 +601,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       if (savedId && savedId !== "default" && savedKey) {
         state.workspaceId = savedId;
         state.workspaceApiKey = savedKey;
-        state.workspaceName = savedName || savedId;
+        state.workspaceName = savedName === savedId ? "" : savedName;
       }
     } catch (_e) {
       // ignore storage errors
@@ -1181,6 +1185,16 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     var full = state.view === "analytics";
     return apiJson(full ? "/metrics" : "/inbox/counts")
       .then(function (m) {
+        // Older sessions cached the ID as the name. Repair just the label, never another tab's credentials.
+        if (m.workspace_name && m.workspace_name !== state.workspaceName) {
+          state.workspaceName = m.workspace_name;
+          updateWorkspaceLabel();
+          try {
+            if (localStorage.getItem("siftpane_ws_id") === state.workspaceId) {
+              localStorage.setItem("siftpane_ws_name", state.workspaceName);
+            }
+          } catch (_e) { /* The current session still has the name. */ }
+        }
         if (generation !== state.metricsGeneration) return;
         state.metrics = m;
         var st = m.by_status || {};
@@ -2617,7 +2631,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
           $("createWorkspaceModal").hidden = false;
           $("createWsForm").hidden = true;
           $("createWsResultBox").hidden = false;
-          showToast("Workspace created: " + created.workspace_id, "ok");
+          showToast("Created workspace " + created.name, "ok");
         })
         .catch(function (err) {
           showToast(err.message, "err");
@@ -2653,9 +2667,12 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       })
         .then(function (res) {
           if (!res.ok) throw new Error("Check your workspace ID and access key.");
-          saveWorkspaceCredentials(wsId, wsKey, wsId);
+          return res.json();
+        })
+        .then(function (workspace) {
+          saveWorkspaceCredentials(wsId, wsKey, workspace.workspace_name);
           closeSwitchWsModal();
-          showToast(isReviewer() ? "Signed in as a reviewer." : "Switched to workspace " + wsId, "ok");
+          showToast("Switched to " + state.workspaceName + (isReviewer() ? " as a reviewer" : ""), "ok");
           reloadWorkspaceSession();
         })
         .catch(function (err) {

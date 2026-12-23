@@ -32,7 +32,10 @@ const assert = require("node:assert/strict");
     await click("#sandboxIntakeCreateWsBtn");
     await p.fill("#createWsNameInput","Harbor studio");
     await click("#createWsSubmitBtn");
+    await p.locator("#enterCreatedWsBtn").waitFor();
+    const ownerKey = await p.inputValue("#createdWsKeyVal");
     await click("#enterCreatedWsBtn");
+    assert.equal(await p.textContent("#workspaceIndicatorLabel"), "Harbor studio");
     assert.equal(await p.inputValue("#createdWsKeyVal"), "");
     await p.waitForFunction(() => document.querySelector("#widgetPreviewFrame").src.includes("workspace_id="));
     await widget.locator('#spSubmit:enabled').waitFor();
@@ -167,13 +170,26 @@ const assert = require("node:assert/strict");
     await p.setViewportSize({width:1280,height:800});
     await click("#dismissReviewerKey");
     assert.ok(!(await p.inputValue("#reviewerKey")));
-    await other.click("#workspaceIndicatorBtn");
-    await other.click("#switchWsIdInput");
-    await other.fill("#switchWsIdInput",workspaceId);
-    await other.click("#switchWsKeyInput");
-    await other.fill("#switchWsKeyInput",reviewerKey);
-    await other.click("#switchWsForm button[type=submit]");
-    await other.locator("#workspaceIndicatorLabel").filter({hasText:"Reviewer"}).waitFor({timeout:6500});
+    const checkSignIn = async (key,expected) => {
+      await other.click("#workspaceIndicatorBtn");
+      await other.click("#switchWsIdInput");
+      await other.fill("#switchWsIdInput",workspaceId);
+      await other.click("#switchWsKeyInput");
+      await other.fill("#switchWsKeyInput",key);
+      await other.click("#switchWsForm button[type=submit]");
+      await other.locator("#switchWorkspaceModal").waitFor({state:"hidden",timeout:6500});
+      assert.equal(await other.textContent("#workspaceIndicatorLabel"), expected);
+      assert.equal(await other.evaluate(() => localStorage.getItem("siftpane_ws_name")), "Harbor studio");
+
+      // Restore a session from the build that stored the workspace ID as its display name.
+      await other.evaluate(id => localStorage.setItem("siftpane_ws_name",id),workspaceId);
+      await other.reload({waitUntil:"domcontentloaded"});
+      await other.locator("#workspaceIndicatorName").filter({hasText:"Harbor studio"}).waitFor({timeout:6500});
+      assert.equal(await other.textContent("#workspaceIndicatorLabel"), expected);
+      assert.equal(await other.evaluate(() => localStorage.getItem("siftpane_ws_name")), "Harbor studio");
+    };
+    await checkSignIn(ownerKey,"Harbor studio");
+    await checkSignIn(reviewerKey,"Harbor studio · Reviewer");
     await other.locator(".message-row").first().waitFor({timeout:6500});
     for (const panel of ["kb", "widget", "settings"]) {
       assert.ok(await other.locator('[data-view="' + panel + '"]').isHidden());
@@ -192,6 +208,7 @@ const assert = require("node:assert/strict");
 
     await click("#workspaceIndicatorBtn");
     await click("#switchToSandboxBtn");
+    assert.equal(await p.textContent("#workspaceIndicatorLabel"), "Public demo");
     await view("all");
     await p.locator(".message-row").first().waitFor();
     assert.equal(await p.locator(".message-row").count(), 4);

@@ -215,6 +215,10 @@ def test_forms_named_reviewer_and_private_delivery(tmp_path):
         url = "/events/" + event.event_id
         key = client.post("/team", headers=owner, json={"name": "Ana"}).json()["key"]
         headers = {**owner, "X-API-Key": key}
+        for auth in (owner, headers):
+            assert client.get("/inbox/counts", headers=auth).json()["workspace_name"] == "Customer"
+            wrong_workspace = {**auth, "X-Workspace-Id": "ws_fedcba9876543210"}
+            assert client.get("/inbox/counts", headers=wrong_workspace).status_code == 403
         assert client.get("/team", headers=headers).status_code == 403
         assert (
             client.get("/inbox", headers={**headers, "X-Workspace-Id": "default"}).status_code

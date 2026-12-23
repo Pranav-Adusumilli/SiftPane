@@ -605,8 +605,11 @@ def _resolve_workspace_auth(request: Request) -> str:
 
     if expected_admin and candidate and hmac.compare_digest(candidate, expected_admin):
         target_ws = requested_ws_hdr or "default"
-        if target_ws != "default" and repo.get_workspace(target_ws) is None:
-            raise HTTPException(status_code=404, detail=f"Workspace '{target_ws}' not found")
+        if target_ws != "default":
+            workspace = repo.get_workspace(target_ws)
+            if workspace is None:
+                raise HTTPException(status_code=404, detail=f"Workspace '{target_ws}' not found")
+            request.state.workspace = workspace
         request.state.workspace_id = target_ws
         request.state.actor = "administrator"
         request.state.sandbox_readonly = False
@@ -1642,7 +1645,9 @@ def create_app(
     @fastapi_app.get("/inbox/counts", dependencies=[Depends(_resolve_workspace_auth)])
     def inbox_counts(request: Request):
         ws_id = _ws(request)
+        workspace = getattr(request.state, "workspace", None)
         return dict(_pipeline(request).repo.inbox_counts(ws_id), active_triage_provider=provider_label(request),
+                    workspace_name=workspace.name if workspace else None,
                     actor=getattr(request.state,"actor",None),
                     reviewer=getattr(request.state,"reviewer",False))
 
