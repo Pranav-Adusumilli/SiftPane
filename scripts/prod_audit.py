@@ -1,4 +1,4 @@
-"""Non-destructive Sprint 6 production audit script for SiftPane on Render + Neon Postgres."""
+"""SiftPane audit that creates workspaces, writes documents and approves a test inquiry."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import json
 import os
 import re
 import secrets
-import sys
 import time
 from dataclasses import dataclass
 
@@ -237,11 +236,9 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
         t0 = time.perf_counter()
         def_res = client.get("/events", headers=default_headers, timeout=20.0)
         def_ms = _ms(t0)
-        default_event_ids: set[str] = set()
         if def_res.status_code == 200:
             def_data = def_res.json()
             total = int(def_data.get("total", 0))
-            default_event_ids = {item.get("event_id", "") for item in def_data.get("items", [])}
             passed = total >= 4
             detail = f"default total={total}, items_returned={len(def_data.get('items', []))}"
         else:
@@ -286,6 +283,30 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
             f"{def_gh_put.status_code}/{def_gm_sync.status_code}",
             def_write_ms,
             "Unauthenticated PUT /connectors/github and POST /connectors/gmail/sync rejected",
+        )
+
+        t0 = time.perf_counter()
+        def_intake_res = client.post(
+            "/w/default/intake",
+            json={
+                "source": "website_form",
+                "external_id": f"audit_default_ro_{ts}",
+                "sender_name": "Sandbox Probe",
+                "sender_email": f"probe+{ts}@audit.invalid",
+                "subject": "Read-only sandbox lock check",
+                "body": "Public sandbox intake must be blocked when PUBLIC_SANDBOX_READONLY=true.",
+            },
+            timeout=20.0,
+        )
+        def_intake_ms = _ms(t0)
+        _record(
+            results,
+            "3. Public Sandbox",
+            "POST /w/default/intake (blocked 403)",
+            def_intake_res.status_code == 403,
+            str(def_intake_res.status_code),
+            def_intake_ms,
+            f"detail={def_intake_res.text[:140]}",
         )
 
         # 4. Multi-Tenant Workspace Creation (max 2) & E2E Flow
@@ -492,7 +513,13 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
         app_res = client.post(
             f"/events/{sales_event_id}/approve",
             headers=ws_a_headers,
-            json={"reviewer": "prod_audit", "notes": "Sprint 5 live verification"},
+            json={
+                "review_version": ev_obj.get("review_version"),
+                "action_version": detail_body.get("action_version"),
+                "actions": [item["action"] for item in detail_body.get("action_options", [])
+                            if item.get("mode") == "simulation"],
+                "notes": "Deployment verification",
+            },
             timeout=20.0,
         )
         app_ms = _ms(t0)
@@ -535,7 +562,7 @@ def run_audit(base_url: str, admin_api_key: str = "") -> tuple[list[CheckResult]
         cross_approve = client.post(
             f"/events/{sales_event_id}/approve",
             headers=ws_b_headers,
-            json={"reviewer": "cross_tenant_probe"},
+            json={"review_version": ev_obj.get("review_version"), "actions": []},
             timeout=20.0,
         )
         cross_ms3 = _ms(t0)
@@ -858,7 +885,7 @@ def format_markdown_report(results: list[CheckResult], meta: dict[str, object]) 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Non-destructive Sprint 6 live production audit")
+    parser = argparse.ArgumentParser(description="State-changing SiftPane deployment audit for disposable targets")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument(
         "--admin-api-key",

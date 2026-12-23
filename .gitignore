@@ -8,6 +8,12 @@ data/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.dump
+backups/
 *.log
 output.txt
 .venv/

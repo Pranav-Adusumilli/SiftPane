@@ -20,7 +20,6 @@ from app.models import (
     ReindexResponse,
     RetrievedChunk,
     to_utc_iso,
-    utc_now_iso,
 )
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
@@ -73,15 +72,30 @@ def chunk_markdown_document(source_file: str, markdown_text: str) -> list[tuple[
         sections.append((current_title, tail))
 
     chunks: list[tuple[str, str, str]] = []
+    used = set()
+
+    def unique(title):
+        candidate, i = title, 1
+        while candidate in used:
+            i += 1
+            candidate = f"{title} ({i})"
+        used.add(candidate)
+        return candidate
+
     for section_title, body in sections:
         if len(body) <= _MAX_CHUNK_CHARS:
+            section_title = unique(section_title)
             digest = hashlib.sha256(
                 f"{source_file}\x1f{section_title}\x1f{body}".encode("utf-8")
             ).hexdigest()
             chunks.append((section_title, body, digest))
             continue
 
-        paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()]
+        paragraphs = [
+            p[i:i+_MAX_CHUNK_CHARS]
+            for raw in body.split("\n\n") if (p := raw.strip())
+            for i in range(0,len(p),_MAX_CHUNK_CHARS)
+        ]
         current_group: list[str] = []
         current_len = 0
         part_idx = 1
@@ -90,7 +104,7 @@ def chunk_markdown_document(source_file: str, markdown_text: str) -> list[tuple[
             projected = current_len + len(para) + (2 if current_group else 0)
             if current_group and projected > _MAX_CHUNK_CHARS:
                 content = "\n\n".join(current_group)
-                titled = f"{section_title} (Part {part_idx})" if part_idx > 1 else section_title
+                titled = unique(f"{section_title} (Part {part_idx})" if part_idx > 1 else section_title)
                 digest = hashlib.sha256(
                     f"{source_file}\x1f{titled}\x1f{content}".encode("utf-8")
                 ).hexdigest()
@@ -104,7 +118,7 @@ def chunk_markdown_document(source_file: str, markdown_text: str) -> list[tuple[
 
         if current_group:
             content = "\n\n".join(current_group)
-            titled = f"{section_title} (Part {part_idx})" if part_idx > 1 else section_title
+            titled = unique(f"{section_title} (Part {part_idx})" if part_idx > 1 else section_title)
             digest = hashlib.sha256(
                 f"{source_file}\x1f{titled}\x1f{content}".encode("utf-8")
             ).hexdigest()
@@ -170,8 +184,15 @@ class KnowledgeBaseIndex:
             self._repo.delete_kb_doc(stale_name, workspace_id="default", mark_db_managed=False)
 
     def ensure_indexed(self, workspace_id: str = "default") -> ReindexResponse | None:
-        """Seed bundled Markdown docs into 'default' kb_docs when empty and ensure chunks are indexed."""
+        """Seed the entire starter set before a second replica can index a partial set."""
         ws = self._validate_workspace_id(workspace_id)
+        if ws == "default" and self._repo.postgres:
+            with self._repo.transaction(write=False) as run:
+                run("SELECT pg_advisory_xact_lock(71083225)")
+                return self._ensure_indexed(ws)
+        return self._ensure_indexed(ws)
+
+    def _ensure_indexed(self, ws: str) -> ReindexResponse | None:
         if ws == "default":
             if not self._repo.list_kb_docs("default") and not self._repo.is_kb_db_managed("default"):
                 self._sync_default_disk_to_kb_docs()

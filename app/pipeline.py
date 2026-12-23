@@ -7,9 +7,12 @@ import time
 from collections.abc import Callable
 
 from app.context import ContextEnricher
+from app.processing import triage_claim
+from app.operations import ClaimLost
 from app.db import EventNotFoundError, EventRepository
 from app.events_bus import EventBroadcaster
 from app.executors import ActionDispatcher
+from app.delivery import DeliveryQueue
 from app.models import (
     ALL_STATUSES,
     ApproveRequest,
@@ -30,7 +33,7 @@ from app.models import (
     normalize_body,
 )
 from app.notifier import ActionNotifier
-from app.triage import Triager
+from app.triage import Triager, redact_provider_secrets
 
 logger = logging.getLogger("triagepulse.pipeline")
 
@@ -56,6 +59,7 @@ class TriagePipeline:
         self.max_attempts = max(1, max_attempts)
         self.context_enricher = context_enricher
         self.action_dispatcher = action_dispatcher or ActionDispatcher(repo)
+        self.delivery = DeliveryQueue(repo, self.action_dispatcher, notifier)
         self.broadcaster = broadcaster
         self.triager_resolver = triager_resolver
         self.on_work_queued = on_work_queued
@@ -85,35 +89,14 @@ class TriagePipeline:
 
     def _execute_triage(
         self,
-        event_id: str,
+        job: EventResponse,
         intake: IntakeEventRequest,
         workspace_id: str = "default",
     ) -> IntakeResponse:
         started = time.perf_counter()
-        active_triager = self.triager
-        owns_triager = False
-        if self.triager_resolver is not None:
-            active_triager, owns_triager = self.triager_resolver(workspace_id, self.triager)
+        event_id = job.event_id
         try:
-            context = (
-                self.context_enricher.enrich(
-                    intake,
-                    current_event_id=event_id,
-                    workspace_id=workspace_id,
-                )
-                if self.context_enricher is not None
-                else None
-            )
-            result = active_triager.triage(intake, context=context)
-            updated = self.repo.mark_triaged(
-                event_id=event_id,
-                decision=result.decision,
-                status=result.target_status,
-                latency_ms=result.latency_ms,
-                provider=result.provider,
-                usage=result.usage,
-                context_used=context.to_trace_summary() if context is not None else None,
-            )
+            updated, result = triage_claim(self, job, intake, 360)
             self._emit("event_triaged", updated)
             return IntakeResponse(
                 event_id=updated.event_id,
@@ -123,15 +106,18 @@ class TriagePipeline:
                 message=f"Triaged to '{updated.status}' via {result.provider}.",
                 event=updated,
             )
+        except ClaimLost:
+            raise
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            error_msg = f"{type(exc).__name__}: {exc}"
-            logger.warning("Triage failed for event %s: %s", event_id, error_msg)
+            error_msg = redact_provider_secrets(f"{type(exc).__name__}: {exc}")
+            logger.warning("Triage failed for event %s (%s)", event_id, type(exc).__name__)
             updated = self.repo.mark_failed(
                 event_id=event_id,
                 error_msg=error_msg,
                 latency_ms=latency_ms,
-                provider=active_triager.provider_name,
+                provider=getattr(exc, "provider_name", self.triager.provider_name),
+                claim_token=job.worker_id,
             )
             self._emit("event_triaged", updated)
             return IntakeResponse(
@@ -142,9 +128,7 @@ class TriagePipeline:
                 message=f"Triage failed safely: {error_msg}",
                 event=updated,
             )
-        finally:
-            if owns_triager:
-                active_triager.close()
+
 
     def ingest_event(
         self,
@@ -193,7 +177,7 @@ class TriagePipeline:
                 event=event,
             )
 
-        return self._execute_triage(event.event_id, intake, workspace_id=workspace_id)
+        return self._execute_triage(event, intake, workspace_id=workspace_id)
 
     def get_event_detail(
         self,
@@ -206,8 +190,12 @@ class TriagePipeline:
             raise EventNotFoundError(f"Event '{event_id}' not found")
         audit_logs = self.repo.get_audit_log(event_id, workspace_id=workspace_id)
         executions = self.repo.list_action_executions(event_id, workspace_id=workspace_id)
+        queue, thread = self.repo.review_context(event)
+        options, version = self.delivery.preview(event)
         return EventDetailResponse(
             event=event,
+            queue=queue, thread=thread,
+            action_options=options, action_version=version,
             audit_logs=audit_logs,
             action_executions=executions,
         )
@@ -222,18 +210,21 @@ class TriagePipeline:
         approved = self.repo.mark_approved(
             event_id=event_id,
             approved_by=payload.reviewer,
+            plan=lambda execute, event: self.delivery.plan(execute, event, payload.actions, payload.action_version),
             final_reply=payload.draft_reply,
             notes=payload.notes,
+            review_version=payload.review_version,
             workspace_id=workspace_id,
         )
-        notification_outcome = self.notifier.dispatch_approved(approved)
+        self.delivery.notify(event_id)
+        notification_outcome = self.notifier.log_approval(approved)
         final_event = self.repo.record_notification_result(
             event_id=event_id,
             status=notification_outcome.status,
             detail=notification_outcome.detail,
         )
 
-        executions = self.action_dispatcher.run_for_approved_event(final_event)
+        executions = self.repo.list_action_executions(event_id, workspace_id=workspace_id)
 
         original_reply = approved.decision.draft_reply if approved.decision else ""
         final_reply = approved.final_reply or ""
@@ -274,6 +265,7 @@ class TriagePipeline:
             event_id=event_id,
             rejected_by=payload.reviewer,
             reason=payload.reason,
+            review_version=payload.review_version,
             workspace_id=workspace_id,
         )
         if payload.reason and payload.reason.strip():
@@ -321,12 +313,13 @@ class TriagePipeline:
                 duplicate=True,
                 status=event.status,
                 message=(
+                    "Approved events cannot be replayed." if event.status == "approved" else
                     f"Event is in status '{event.status}'; pass force_reprocess=true to replay."
                 ),
                 event=event,
             )
         return self._execute_triage(
-            event.event_id,
+            event,
             self._event_to_intake(event),
             workspace_id=workspace_id,
         )

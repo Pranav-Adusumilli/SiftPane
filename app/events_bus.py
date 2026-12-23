@@ -29,6 +29,7 @@ class EventBroadcaster:
     ) -> None:
         self._lock = threading.Lock()
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]] = set()
+        self._workspace_for_queue = {}
         self._max_queue_size = max(16, max_queue_size)
         self.heartbeat_seconds = max(0.05, float(heartbeat_seconds))
         self.recent_events: list[dict[str, Any]] = []
@@ -96,7 +97,8 @@ class EventBroadcaster:
             self.recent_events.append(payload)
             if len(self.recent_events) > self._max_recent:
                 self.recent_events = self.recent_events[-self._max_recent :]
-            targets = list(self._subscribers)
+            targets = [(loop, q) for loop, q in self._subscribers
+                       if self._workspace_for_queue.get(q) in (None, workspace_id)]
 
         dead_targets: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]] = []
         for loop, queue in targets:
@@ -111,6 +113,8 @@ class EventBroadcaster:
         if dead_targets:
             with self._lock:
                 self._subscribers.difference_update(dead_targets)
+                for _, queue in dead_targets:
+                    self._workspace_for_queue.pop(queue, None)
         return payload
 
     @asynccontextmanager
@@ -132,6 +136,7 @@ class EventBroadcaster:
         *,
         is_disconnected: Any | None = None,
         workspace_id: str | None = "default",
+        can_read: Any | None = None,
     ) -> AsyncIterator[str]:
         """Yield SSE wire-formatted event frames scoped by workspace_id and keep-alive heartbeats."""
         loop = asyncio.get_running_loop()
@@ -139,6 +144,7 @@ class EventBroadcaster:
         entry = (loop, queue)
         with self._lock:
             self._subscribers.add(entry)
+            self._workspace_for_queue[queue] = workspace_id
         try:
             yield ": connected\n\n"
             while not self._closed:
@@ -158,6 +164,8 @@ class EventBroadcaster:
                     and str(item.get("workspace_id") or "default") != workspace_id
                 ):
                     continue
+                if can_read is not None and not await asyncio.to_thread(can_read):
+                    break
                 event_name = str(item.get("type") or "message")
                 yield f"event: {event_name}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
         except (asyncio.CancelledError, GeneratorExit):
@@ -165,3 +173,4 @@ class EventBroadcaster:
         finally:
             with self._lock:
                 self._subscribers.discard(entry)
+                self._workspace_for_queue.pop(queue, None)

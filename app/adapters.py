@@ -5,6 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import json
+from email.parser import BytesParser, Parser
+from email.policy import default
+from urllib.parse import parse_qsl
 import re
 from email.utils import parseaddr
 from typing import Any
@@ -84,10 +88,14 @@ def _html_to_plain(raw_html: str) -> str:
 def parse_github_webhook(
     event_type: str,
     payload: dict[str, Any],
+    delivery_id: str | None = None,
 ) -> IntakeEventRequest | AdapterIgnoredResponse:
     """
     Normalize GitHub `issues` (opened/reopened) and `issue_comment` (created) webhooks.
     """
+    delivery = "github:delivery:" + delivery_id.strip() if delivery_id and delivery_id.strip() else None
+    if delivery and len(delivery) > 200:
+        raise HTTPException(422, "Invalid delivery ID")
     norm_event = (event_type or "").strip().lower()
     action = str(payload.get("action") or "").strip().lower()
 
@@ -99,6 +107,8 @@ def parse_github_webhook(
         )
 
     repo_info = payload.get("repository") or {}
+    if not isinstance(repo_info,dict):
+        raise HTTPException(422, "Invalid repository")
     repo = str(repo_info.get("full_name") or "").strip()
     issue = payload.get("issue")
 
@@ -115,6 +125,9 @@ def parse_github_webhook(
         number = int(issue["number"])
         title = str(issue.get("title") or "").strip()
         raw_body = str(issue.get("body") or "").strip() or title or "(empty issue body)"
+        if title.startswith("[SiftPane P0/High]") and raw_body.startswith("### Automated Escalation from SiftPane"):
+            return AdapterIgnoredResponse(source="github_issue", event_type="issues",
+                                          reason="SiftPane escalation already tracked")
         author = str((issue.get("user") or {}).get("login") or "").strip() or None
         labels = [
             str(lbl["name"]).strip()
@@ -126,7 +139,7 @@ def parse_github_webhook(
 
         return IntakeEventRequest(
             source="github_issue",
-            external_id=f"github:{repo}#{number}"[:200],
+            external_id=delivery or (f"github:{repo}#{number}" + (":reopened" if action == "reopened" else ""))[:200],
             sender_name=author[:150] if author else None,
             sender_email=None,
             subject=(title or f"GitHub Issue #{number}")[:300],
@@ -134,6 +147,7 @@ def parse_github_webhook(
             metadata={
                 "repo": repo,
                 "issue_number": number,
+                "thread_id": f"github:{repo}#{number}",
                 "labels": labels,
                 "html_url": html_url,
                 "action": action,
@@ -176,7 +190,7 @@ def parse_github_webhook(
 
         return IntakeEventRequest(
             source="github_issue",
-            external_id=ext_id[:200],
+            external_id=delivery or ext_id[:200],
             sender_name=author[:150] if author else None,
             sender_email=None,
             subject=(
@@ -186,6 +200,7 @@ def parse_github_webhook(
             metadata={
                 "repo": repo,
                 "issue_number": number,
+                "thread_id": f"github:{repo}#{number}",
                 "comment_id": comment_id,
                 "labels": labels,
                 "html_url": html_url,
@@ -201,12 +216,47 @@ def parse_github_webhook(
     )
 
 
+def decode_email_payload(content_type: str, raw: bytes) -> dict[str, Any]:
+    """Decode a normalized JSON or multipart message after webhook authentication."""
+    if len(raw) > 2_000_000:
+        raise HTTPException(413, "Email webhook exceeds 2 MB")
+    mime = content_type.split(";",1)[0].strip().lower()
+    try:
+        if mime == "multipart/form-data":
+            header = ("Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n").encode("ascii")
+            form = BytesParser(policy=default).parsebytes(header + raw)
+            if not form.is_multipart() or form.defects:
+                raise ValueError("Invalid multipart payload")
+            data = {}
+            for part in form.iter_parts():
+                name = part.get_param("name",header="content-disposition")
+                if name and part.get_filename() is None and not part.is_multipart():
+                    data[name] = (part.get_payload(decode=True) or b"").decode("utf-8",errors="replace")
+            return data
+        if mime == "application/x-www-form-urlencoded":
+            return dict(parse_qsl(raw.decode(),max_num_fields=100))
+        if mime and mime!="application/json":
+            raise HTTPException(415,"Use JSON or form data for inbound email")
+        payload = json.loads(raw)
+        if isinstance(payload,dict):
+            return payload
+    except (ValueError,TypeError) as exc:
+        raise HTTPException(422,"Invalid inbound email payload") from exc
+    raise HTTPException(422,"Expected an inbound email object")
+
+
 def parse_email_webhook(payload: dict[str, Any]) -> IntakeEventRequest:
     """
-    Normalize Postmark, SendGrid, Mailgun, or Resend inbound email webhook payloads.
+    Normalize common field names from messages that already contain the email body.
     """
     # Case-insensitive lookup helper
     lowered_map = {str(k).lower(): v for k, v in payload.items()}
+
+    if isinstance(lowered_map.get("headers"),str):
+        headers = Parser(policy=default).parsestr(lowered_map["headers"],headersonly=True)
+        for field in ("Message-ID","In-Reply-To","References","From","Subject","To"):
+            if headers.get(field):
+                lowered_map.setdefault(field.lower(),str(headers[field]))
 
     raw_from = (
         lowered_map.get("from")
@@ -261,7 +311,10 @@ def parse_email_webhook(payload: dict[str, Any]) -> IntakeEventRequest:
     if to_addr:
         metadata["to"] = str(to_addr)[:200]
     if clean_message_id:
-        metadata["message_id"] = clean_message_id
+        metadata["message_id"] = clean_message_id[:200]
+    references = str(lowered_map.get("references") or lowered_map.get("in-reply-to") or clean_message_id or "").split()
+    if references:
+        metadata["thread_id"] = references[0][:200]
 
     return IntakeEventRequest(
         source="inbound_email",

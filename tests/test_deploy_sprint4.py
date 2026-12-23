@@ -47,23 +47,26 @@ def test_landing_page_app_route_and_strict_csp(tmp_path: Path) -> None:
         assert "'unsafe-inline'" not in csp
 
         html = land_res.text
-        assert "Human-in-the-loop AI triage for Gmail, website forms, and GitHub" in html
+        assert "One inbox for every inquiry." in html
         assert 'href="/app"' in html
-        assert "Try Live Sandbox" in html
+        assert "Explore the demo" in html
         assert 'href="/app?action=create-workspace"' in html
-        assert "Create Private Workspace" in html
-        assert "1. Ingest" in html
-        assert "2. AI Drafts with Your Docs" in html
-        assert "3. Human Approves &amp; Teaches" in html
-        assert "Strict HITL Guardrail" in html
-        assert "Fernet-Encrypted BYOK Keys" in html
-        assert "1-Line Embeddable Widget" in html
+        assert "Create a workspace" in html
+        assert "Connect an inbox or form" in html
+        assert "Add your answers" in html
+        assert "Review before sending" in html
+        assert "Use built-in rules or connect your own AI account" in html
+        assert "contact button" in html and "Gmail" in html and "GitHub" in html
+        icon = re.search(r'<link rel="icon"[^>]+href="(/ui/favicon\.svg\?v=[\w-]+)"', html)
+        assert icon
+        icon_url = icon.group(1)
+        assert f'src="{icon_url}"' in html
         # Zero inline <style> or inline <script> blocks
         assert "<style" not in html.lower()
         assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html, re.IGNORECASE)
 
         # Static favicon and landing script
-        fav_res = client.get("/ui/favicon.svg")
+        fav_res = client.get(icon_url)
         assert fav_res.status_code == 200
         assert "image/svg+xml" in fav_res.headers["content-type"]
 
@@ -79,6 +82,8 @@ def test_landing_page_app_route_and_strict_csp(tmp_path: Path) -> None:
         assert "'unsafe-inline'" not in app_csp
         assert 'id="sandboxBanner"' in app_res.text
         assert 'id="workspaceIndicatorBtn"' in app_res.text
+        assert f'href="{icon_url}"' in app_res.text
+        assert f'src="{icon_url}"' in app_res.text
         assert 'id="createWorkspaceModal"' in app_res.text
         assert 'id="switchWorkspaceModal"' in app_res.text
 
@@ -301,14 +306,25 @@ def test_public_sandbox_readonly_and_workspace_signup_flags(tmp_path: Path) -> N
             assert bad_res.status_code == 403
             assert bad_res.json()["detail"] == expected_msg
 
-        # Admin key still unlocks full mutations on 'default'
+        # Admin writes operate on host data. Anonymous examples have no host record.
+        admin = {"X-API-Key": admin_key}
+        assert client.get("/events", headers=admin).json()["total"] == 0
+        assert client.get(f"/events/{pending_id}", headers=admin).status_code == 404
+        host = client.post(
+            "/webhooks/intake?sync=true", headers=admin,
+            json={"source": "website_form", "body": "Please send a quote for our project."},
+        )
+        assert host.status_code == 200
+        host_id = host.json()["event_id"]
         ok_approve = client.post(
-            f"/events/{pending_id}/approve",
+            f"/events/{host_id}/approve",
             headers={"X-API-Key": admin_key},
             json={"reviewer": "admin"},
         )
         assert ok_approve.status_code == 200
         assert ok_approve.json()["event"]["status"] == "approved"
+        assert client.get(f"/events/{host_id}").status_code == 404
+        assert client.get(f"/events/{pending_id}").json()["event"]["status"] == "needs_approval"
 
         ok_rt = client.put(
             "/settings/runtime",
@@ -341,7 +357,7 @@ def test_public_sandbox_readonly_and_workspace_signup_flags(tmp_path: Path) -> N
 
         ws_headers = {"X-API-Key": ws_data["api_key"], "X-Workspace-Id": ws_data["workspace_id"]}
         intake = client.post(
-            f"/w/{ws_data['workspace_id']}/intake?sync=true",
+            f"/w/{ws_data['workspace_id']}/intake?sync=true", headers=ws_headers,
             json={
                 "source": "embed_widget",
                 "external_id": "self_serve_1",
@@ -463,7 +479,7 @@ def test_stateless_db_backed_kb_docs_survive_disk_wipe_and_stay_isolated(tmp_pat
         assert reidx_a.json()["removed"] == 0
 
         lead_a = c2.post(
-            f"/w/{ws_a['workspace_id']}/intake?sync=true",
+            f"/w/{ws_a['workspace_id']}/intake?sync=true", headers=h_a,
             json={
                 "source": "embed_widget",
                 "external_id": "stateless_lead_1",
@@ -581,6 +597,3 @@ def test_livez_health_resilience_and_worker_event_wakeup(tmp_path: Path, monkeyp
     monkeypatch.setattr(db_postgres.psycopg, "connect", _forbid_connect)
     pg_stub.init_schema()
     assert called_connect is False
-
-
-

@@ -8,6 +8,7 @@ import hmac
 import json
 import socket
 import time
+from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -68,7 +69,7 @@ def test_widget_intake_sse_kb_edit_approve_dispatch_and_feedback_loop(tmp_path: 
         start_worker=False,
     )
 
-    with TestClient(app) as client:
+    with closing(repo), mock_http, TestClient(app) as client:
         # Provision isolated workspace
         ws_res = client.post("/workspaces", json={"name": "Widget Tenant"})
         assert ws_res.status_code == 201
@@ -169,7 +170,7 @@ def test_widget_intake_sse_kb_edit_approve_dispatch_and_feedback_loop(tmp_path: 
         assert fb_list["items"][0]["review_notes"] == reviewer_note
 
         followup_res = client.post(
-            f"{ws['intake_path']}?sync=true",
+            f"{ws['intake_path']}?sync=true", headers=headers,
             json={
                 "source": "embed_widget",
                 "external_id": "widget_lead_101",
@@ -284,7 +285,7 @@ def test_github_issue_intake_high_priority_escalation_and_replay_idempotency(tmp
     raw_bytes = json.dumps(gh_payload).encode("utf-8")
     sig = "sha256=" + hmac.new(gh_secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
 
-    with TestClient(app) as client:
+    with closing(repo), mock_http, TestClient(app) as client:
         r1 = client.post(
             "/webhooks/github?sync=true",
             content=raw_bytes,

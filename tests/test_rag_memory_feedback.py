@@ -304,10 +304,11 @@ def test_closed_loop_feedback_capture_and_subsequent_injection(tmp_path: Path) -
         assert any("pricing_and_packages.md" in c for c in ctx["kb_citations"])
         assert len(ctx["feedback_example_ids"]) >= 1
         assert edited_only["items"][0]["id"] in ctx["feedback_example_ids"]
-        assert "40/40/20 milestone billing" in ev3["decision"]["next_action"]
+        assert "40/40/20 milestone billing" not in ev3["decision"]["next_action"]
 
         # Verify structured XML boundaries in the prompt passed to the LLM
         latest_prompt = captured_prompts[-1]
+        assert "Cite 40/40/20" not in latest_prompt
         assert "<knowledge_base_context>" in latest_prompt
         assert "<sender_history>" in latest_prompt
         assert "<human_feedback_examples>" in latest_prompt

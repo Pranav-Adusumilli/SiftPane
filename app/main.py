@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
@@ -29,12 +30,11 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import ValidationError
 
 from app.adapters import (
+    decode_email_payload,
     parse_email_webhook,
     parse_github_webhook,
     verify_github_signature,
@@ -49,6 +49,7 @@ from app.db import (
     create_repository,
 )
 from app.events_bus import EventBroadcaster
+from app.http_limits import IntakeSizeLimit
 from app.executors import ActionDispatcher
 from app.gmail_poller import (
     _EMAIL_LIKE_RE,
@@ -67,6 +68,7 @@ from app.models import (
     ConnectorStatusItem,
     ConnectorType,
     ConnectorsListResponse,
+    ResendSettings,
     DLQRequeueAllResponse,
     DLQRequeueResponse,
     EventDetailResponse,
@@ -80,6 +82,7 @@ from app.models import (
     GmailTestResponse,
     IntakeEventRequest,
     IntakeResponse,
+    IntakeReceipt,
     IntentType,
     KBDocCreateRequest,
     KBDocDeleteResponse,
@@ -102,15 +105,26 @@ from app.models import (
     WorkspaceCreateResponse,
     WorkspaceConnectorRecord,
     WorkspaceRecord,
+    to_utc_iso,
+    utc_now,
     utc_now_iso,
 )
 from app.notifier import ActionNotifier
 from app.pipeline import TriagePipeline
 from app.rag import KnowledgeBaseIndex
-from app.ratelimit import RateLimitRule, SlidingWindowRateLimiter, extract_client_ip
-from app.sandbox import seed_sandbox_if_empty
+from app.ratelimit import DatabaseRateLimiter, RateLimitRule, extract_client_ip
+from app.operations import ClaimLost
+from app.sandbox import PublicDemo, reset_default_sandbox, seed_sandbox_if_empty
+from app.team import team_router, authenticate_reviewer, reviewer_is_active
 from app.security import SecretCipher, hash_api_key, mask_secret
-from app.triage import Triager, build_llm_provider
+from app.triage import (
+    ModelBudgetExceeded,
+    Triager,
+    build_llm_provider,
+    tenant_http_client,
+    normalize_openai_base_url,
+    redact_provider_secrets,
+)
 from app.worker import TriageWorker
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
@@ -383,7 +397,7 @@ def _build_connector_status_item(
 
 
 def _validate_runtime_base_url(url: str, *, allow_private_webhooks: bool = False) -> str:
-    cleaned = url.strip().rstrip("/")
+    cleaned = normalize_openai_base_url(url)
     parsed = urlparse(cleaned)
     if parsed.username or parsed.password:
         raise HTTPException(status_code=400, detail="LLM base URL must not contain credentials")
@@ -497,6 +511,8 @@ async def _require_webhook_auth(request: Request) -> None:
     """Verify optional HMAC-SHA256 signature or shared secret on webhook intake."""
     secret: str = request.app.state.settings.webhook_secret
     if not secret:
+        if request.app.state.settings.app_env == "production":
+            raise HTTPException(503, "Host webhook disabled until WEBHOOK_SECRET is set")
         return
 
     signature_header = request.headers.get("X-Webhook-Signature", "").strip()
@@ -537,6 +553,37 @@ def _require_workspace_creation_auth(request: Request) -> None:
     _require_admin_auth(request)
 
 
+def _require_strict_admin_403(request: Request) -> None:
+    """Require configured ADMIN_API_KEY on admin-only endpoints (returns 403 otherwise)."""
+    expected_key: str = request.app.state.settings.admin_api_key
+    candidate = _extract_bearer_or_api_key(request)
+    if expected_key and candidate and hmac.compare_digest(candidate, expected_key):
+        return
+    raise HTTPException(status_code=403, detail="Forbidden: valid ADMIN_API_KEY required")
+
+
+def _enforce_public_sandbox_intake_guard(request: Request, workspace_id: str = "default") -> None:
+    """Lock 'default' intake/webhooks when PUBLIC_SANDBOX_READONLY=true unless ADMIN_API_KEY is supplied."""
+    if workspace_id != "default":
+        return
+    cur: Settings = request.app.state.settings
+    if not cur.public_sandbox_readonly:
+        return
+    expected_admin = cur.admin_api_key
+    candidate = _extract_bearer_or_api_key(request)
+    if expected_admin and candidate and hmac.compare_digest(candidate, expected_admin):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Public Sandbox is read-only. Create a free Private Workspace to submit or test live inquiries.",
+    )
+
+
+def _require_public_sandbox_intake_write(request: Request) -> None:
+    """FastAPI dependency guarding 'default' intake/webhook routes in read-only sandbox mode."""
+    _enforce_public_sandbox_intake_guard(request, "default")
+
+
 def _resolve_workspace_auth(request: Request) -> str:
     """
     Authenticate caller and return strict workspace_id for tenant isolation.
@@ -561,11 +608,13 @@ def _resolve_workspace_auth(request: Request) -> str:
         if target_ws != "default" and repo.get_workspace(target_ws) is None:
             raise HTTPException(status_code=404, detail=f"Workspace '{target_ws}' not found")
         request.state.workspace_id = target_ws
+        request.state.actor = "administrator"
         request.state.sandbox_readonly = False
         return target_ws
 
     if candidate:
-        ws = repo.get_workspace_by_api_key_hash(hash_api_key(candidate))
+        ws = (authenticate_reviewer(request, candidate) if candidate.startswith("sp_review_")
+              else repo.get_workspace_by_api_key_hash(hash_api_key(candidate)))
         if ws is None:
             raise HTTPException(status_code=401, detail="Unauthorized: valid API key required")
         if requested_ws_hdr and requested_ws_hdr != ws.workspace_id:
@@ -574,6 +623,8 @@ def _resolve_workspace_auth(request: Request) -> str:
                 detail="Forbidden: workspace API key cannot access another workspace",
             )
         request.state.workspace_id = ws.workspace_id
+        request.state.workspace = ws
+        request.state.actor = getattr(request.state, "actor", "workspace owner")
         request.state.sandbox_readonly = False
         return ws.workspace_id
 
@@ -583,7 +634,7 @@ def _resolve_workspace_auth(request: Request) -> str:
             detail="Unauthorized: workspace API key required for tenant workspace",
         )
 
-    if expected_admin:
+    if expected_admin or cur_settings.public_sandbox_readonly:
         if cur_settings.public_sandbox_readonly:
             if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
                 request.state.workspace_id = "default"
@@ -607,42 +658,32 @@ def _ws(request: Request) -> str:
     return str(getattr(request.state, "workspace_id", None) or "default")
 
 
-def _rate_limit_intake(request: Request) -> None:
-    cur: Settings = request.app.state.settings
-    if not cur.rate_limit_enabled:
+def _budget(request: Request, scope: str, key: str, limit: int, seconds: int = 60):
+    if not request.app.state.settings.rate_limit_enabled:
         return
-    limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
-    client_ip = extract_client_ip(request)
-    allowed, retry_after = limiter.check_and_record(
-        bucket="intake",
-        client_id=client_ip,
-        rule=RateLimitRule(max_requests=cur.rate_limit_intake_per_min, window_seconds=60),
+    allowed, retry = request.app.state.rate_limiter.check_and_record(
+        scope, key, RateLimitRule(limit, seconds)
     )
     if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded for intake endpoint. Retry after {retry_after}s.",
-            headers={"Retry-After": str(retry_after)},
-        )
+        raise HTTPException(429, detail=f"Rate limit exceeded for {scope}. Retry in {retry}s.",
+                            headers={"Retry-After": str(retry), "X-RateLimit-Scope": scope})
 
 
-def _rate_limit_workspaces(request: Request) -> None:
-    cur: Settings = request.app.state.settings
-    if not cur.rate_limit_enabled:
-        return
-    limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
-    client_ip = extract_client_ip(request)
-    allowed, retry_after = limiter.check_and_record(
-        bucket="workspace_create",
-        client_id=client_ip,
-        rule=RateLimitRule(max_requests=cur.rate_limit_workspaces_per_hour, window_seconds=3600),
-    )
-    if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded for workspace creation. Retry after {retry_after}s.",
-            headers={"Retry-After": str(retry_after)},
-        )
+def _rate_limit_intake(request: Request):
+    settings = request.app.state.settings
+    _budget(request, "intake", extract_client_ip(request), settings.rate_limit_intake_per_min)
+    _budget(request, "workspace-intake", request.path_params.get("workspace_id", "default"),
+            settings.workspace_intake_per_min)
+
+
+def _rate_limit_workspaces(request: Request):
+    _budget(request, "workspace_create", extract_client_ip(request),
+            request.app.state.settings.rate_limit_workspaces_per_hour, 3600)
+
+
+def _limit_operations(request: Request, ws: str = Depends(_resolve_workspace_auth)):
+    _budget(request, "workspace-operations", ws, request.app.state.settings.workspace_operations_per_min)
+
 
 
 def create_app(
@@ -661,10 +702,52 @@ def create_app(
     """Application factory supporting clean dependency injection and worker lifecycle."""
     resolved_settings = settings or Settings.from_env()
     _configure_logging(resolved_settings.log_level)
+    if resolved_settings.app_env == "production":
+        if not (resolved_settings.admin_api_key.strip() and resolved_settings.encryption_key.strip()
+                and resolved_settings.database_url.strip().startswith(("postgres://","postgresql://"))):
+            raise ValueError("Production requires ADMIN_API_KEY, ENCRYPTION_KEY and DATABASE_URL")
+        if resolved_settings.public_sandbox_readonly and resolved_settings.gmail_imap_user:
+            raise ValueError("A public sandbox cannot import a host mailbox")
 
     owns_repo = repo is None
     resolved_repo = repo or create_repository(resolved_settings)
-    resolved_triager = triager or Triager(build_llm_provider(resolved_settings))
+    resolved_rate_limiter = DatabaseRateLimiter(resolved_repo)
+
+    # Private workspaces get fresh provider objects and credentials for every job.
+    # Share only a bounded HTTP pool, and keep fallback-only installs network-free.
+    tenant_client = None
+    client_lock = threading.Lock()
+
+    def metered_provider(config, workspace_id):
+        nonlocal tenant_client
+        if workspace_id == "default" or config.llm_provider == "fallback":
+            provider = build_llm_provider(config)
+        else:
+            with client_lock:
+                if tenant_client is None:
+                    tenant_client = tenant_http_client()
+            provider = build_llm_provider(config, http_client=tenant_client)
+
+        def charge():
+            allowed, retry = resolved_rate_limiter.check_and_record(
+                "workspace-model", workspace_id, RateLimitRule(resolved_settings.workspace_model_per_min, 60)
+            )
+            if not allowed:
+                raise ModelBudgetExceeded(retry)
+
+        def pause(delay):
+            resume_at = to_utc_iso(utc_now() + timedelta(seconds=min(86400, max(1, delay))))
+            resolved_repo.pause_provider(workspace_id, resume_at)
+
+        if resolved_settings.rate_limit_enabled:
+            provider.before_request = charge
+            provider.on_rate_limit = pause
+        return provider
+
+    resolved_triager = triager or Triager(
+        metered_provider(resolved_settings, "default"),
+        max_body_chars=resolved_settings.llm_max_body_chars,
+    )
     resolved_notifier = notifier or ActionNotifier.from_settings(resolved_settings)
     resolved_dispatcher = action_dispatcher or ActionDispatcher.from_settings(
         resolved_repo,
@@ -687,7 +770,6 @@ def create_app(
 
     resolved_broadcaster = broadcaster or EventBroadcaster()
     resolved_cipher = SecretCipher(resolved_settings.encryption_key)
-    resolved_rate_limiter = SlidingWindowRateLimiter()
     resolved_gmail_poller = gmail_poller
 
     def _tenant_settings_from_workspace(ws: WorkspaceRecord) -> Settings:
@@ -731,10 +813,13 @@ def create_app(
         if workspace_id == "default":
             return default_triager, False
         ws = resolved_repo.get_workspace(workspace_id)
-        if ws is None or not ws.encrypted_llm_config:
-            return default_triager, False
+        if ws is None:
+            raise ValueError("Workspace no longer exists")
         ws_settings = _tenant_settings_from_workspace(ws)
-        return Triager(build_llm_provider(ws_settings)), True
+        return Triager(
+            metered_provider(ws_settings, workspace_id),
+            max_body_chars=ws_settings.llm_max_body_chars,
+        ), True
 
     pipeline = TriagePipeline(
         repo=resolved_repo,
@@ -761,6 +846,7 @@ def create_app(
         repo=resolved_repo,
         triager=resolved_triager,
         concurrency=resolved_settings.worker_concurrency,
+        workspace_limit=resolved_settings.workspace_concurrency,
         poll_interval_ms=resolved_settings.worker_poll_interval_ms,
         idle_poll_seconds=resolved_settings.worker_idle_poll_seconds,
         lease_seconds=resolved_settings.job_lease_seconds,
@@ -773,6 +859,12 @@ def create_app(
         gmail_sync_capable=resolved_settings.gmail_auto_sync_interval_seconds > 0,
     )
     pipeline.on_work_queued = resolved_worker.notify_new_work
+    pipeline.delivery.cipher = resolved_cipher
+    if resolved_settings.rate_limit_enabled:
+        pipeline.delivery.limiter = resolved_rate_limiter
+        pipeline.delivery.per_minute = resolved_settings.workspace_delivery_per_min
+    pipeline.delivery.allow_tenant_mail = not resolved_settings.actions_dry_run
+    pipeline.delivery.strict_review = resolved_settings.app_env == "production"
 
     ui_cache: dict[str, object] = {"mtime_ns": None, "html": None}
     landing_cache: dict[str, object] = {"mtime_ns": None, "html": None}
@@ -781,16 +873,26 @@ def create_app(
     async def lifespan(_app: FastAPI):
         if resolved_kb is not None:
             resolved_kb.ensure_indexed()
-        if resolved_settings.sandbox_autoseed:
+        if resolved_settings.public_sandbox_readonly:
+            _app.state.demo = PublicDemo(resolved_settings.sandbox_autoseed)
+        elif resolved_settings.sandbox_autoseed:
             seed_sandbox_if_empty(pipeline, resolved_repo)
         if start_worker:
-            await resolved_worker.start()
+            pipeline.delivery.on_update = lambda job: resolved_broadcaster.publish(
+                "event_updated", event_id=job["event_id"], workspace_id=job["workspace_id"], status="approved",
+            )
+            await resolved_worker.start(pipeline.delivery)
         try:
             yield
         finally:
+            if resolved_settings.public_sandbox_readonly:
+                _app.state.demo.close()
             resolved_broadcaster.shutdown()
+            await pipeline.delivery.stop()
             await resolved_worker.stop()
             pipeline.close()
+            if tenant_client is not None:
+                tenant_client.close()
             if owns_repo:
                 resolved_repo.close()
 
@@ -804,6 +906,7 @@ def create_app(
         lifespan=lifespan,
     )
 
+    fastapi_app.include_router(team_router(_resolve_workspace_auth, _limit_operations))
     fastapi_app.state.settings = resolved_settings
     fastapi_app.state.repo = resolved_repo
     fastapi_app.state.triager = resolved_triager
@@ -830,12 +933,14 @@ def create_app(
             if imap_factory is not None
             else getattr(fastapi_app.state, "gmail_imap_factory", None)
         )
+        if ws_id == "default" and cur_settings.app_env == "production" and cur_settings.public_sandbox_readonly:
+            raise HTTPException(403, "The public sandbox cannot import email")
         conn = resolved_repo.get_workspace_connector(ws_id, "gmail")
         if conn is not None:
             if not conn.encrypted_secrets:
                 raise HTTPException(
                     status_code=400,
-                    detail="Save your Gmail address and 16-character App Password in Widget & Connectors first.",
+                    detail="Save your Gmail address and app password under Connections → Gmail first.",
                 )
             try:
                 secrets_map = resolved_cipher.decrypt_json(conn.encrypted_secrets)
@@ -850,7 +955,7 @@ def create_app(
             if not user or not app_pw:
                 raise HTTPException(
                     status_code=400,
-                    detail="Save your Gmail address and 16-character App Password in Widget & Connectors first.",
+                    detail="Save your Gmail address and app password under Connections → Gmail first.",
                 )
             poller = GmailImapPoller(
                 pipeline=pipeline,
@@ -886,11 +991,15 @@ def create_app(
 
         raise HTTPException(
             status_code=400,
-            detail="Save your Gmail address and 16-character App Password in Widget & Connectors first.",
+            detail="Save your Gmail address and app password under Connections → Gmail first.",
         )
 
     if worker is None:
         resolved_worker.workspace_gmail_poller_builder = _build_workspace_gmail_poller
+
+    @fastapi_app.exception_handler(ClaimLost)
+    async def stale_claim(request: Request, exc: ClaimLost):
+        return JSONResponse(status_code=409, content={"detail": "This attempt expired. Reload the inquiry."})
 
     @fastapi_app.exception_handler(RequestValidationError)
     async def safe_validation_exception_handler(
@@ -899,16 +1008,20 @@ def create_app(
     ) -> JSONResponse:
         """Encode RequestValidationError safely even when raw payload contains invalid UTF-8 bytes."""
         del request
-        safe_errors = jsonable_encoder(
-            exc.errors(),
-            custom_encoder={bytes: lambda raw: raw.decode("utf-8", errors="replace")},
-        )
-        return JSONResponse(status_code=422, content={"detail": safe_errors})
+        errors = [{"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
+                  for error in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    fastapi_app.add_middleware(IntakeSizeLimit)
 
     @fastapi_app.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Request-ID",secrets.token_hex(12))
+        if (request.headers.get("X-API-Key") or request.headers.get("Authorization")
+                or request.url.path.startswith("/team") or getattr(request.state, "sandbox_readonly", False)):
+            response.headers["Cache-Control"] = "no-store"
         if request.url.path == "/widget/demo":
             response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         else:
@@ -930,7 +1043,14 @@ def create_app(
         return response
 
     def _pipeline(request: Request) -> TriagePipeline:
+        if getattr(request.state, "sandbox_readonly", False):
+            return request.app.state.demo.pipeline
         return request.app.state.pipeline
+
+    def _knowledge(request: Request) -> KnowledgeBaseIndex | None:
+        if getattr(request.state, "sandbox_readonly", False):
+            return request.app.state.demo.kb
+        return request.app.state.kb_index
 
     def _ingest_for_workspace(
         request: Request,
@@ -941,7 +1061,10 @@ def create_app(
         force_reprocess: bool = False,
         sync: bool = False,
     ) -> IntakeResponse:
-        use_async = request.app.state.settings.async_intake_enabled and not sync
+        settings = request.app.state.settings
+        if settings.app_env == "production" and (sync or force_reprocess) and not getattr(request.state, "actor", None):
+            raise HTTPException(403, "Use authenticated workspace intake for diagnostics")
+        use_async = (settings.app_env == "production" or settings.async_intake_enabled) and not sync
         result = _pipeline(request).ingest_event(
             intake,
             force_reprocess=force_reprocess,
@@ -970,7 +1093,10 @@ def create_app(
         if ui_cache["mtime_ns"] != stat_mtime or ui_cache["html"] is None:
             ui_cache["html"] = UI_PATH.read_text(encoding="utf-8")
             ui_cache["mtime_ns"] = stat_mtime
-        return HTMLResponse(content=str(ui_cache["html"]))
+        html = str(ui_cache["html"])
+        if resolved_settings.public_sandbox_readonly:
+            html = html.replace('data-demo="false"', 'data-demo="true"', 1)
+        return HTMLResponse(content=html)
 
     @fastapi_app.get("/ui/landing.js", include_in_schema=False)
     def serve_landing_js() -> Response:
@@ -1001,6 +1127,11 @@ def create_app(
             media_type="text/css; charset=utf-8",
             headers={"Cache-Control": "no-store"},
         )
+
+    @fastapi_app.get("/ui/review.js", include_in_schema=False)
+    def serve_review_js() -> Response:
+        return Response(content=(UI_DIR/"review.js").read_text(encoding="utf-8"),
+                        media_type="application/javascript", headers={"Cache-Control":"no-store"})
 
     @fastapi_app.get("/ui/app.js", include_in_schema=False)
     def serve_app_js() -> Response:
@@ -1039,6 +1170,7 @@ def create_app(
             if workspace_id and workspace_id != "default"
             else "/webhooks/intake"
         )
+        preview_only = resolved_settings.public_sandbox_readonly and workspace_id in (None, "default")
         demo_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1049,10 +1181,10 @@ def create_app(
 </head>
 <body class="widget-demo-body">
   <div class="widget-demo-card">
-    <h2>Live Embedded Widget Preview</h2>
-    <p>This sandbox page embeds <code>&lt;script src="/widget.js" data-endpoint="{endpoint}"&gt;&lt;/script&gt;</code> inside an isolated Shadow DOM container. Click the Contact button in the bottom-right corner to submit a test inquiry.</p>
+    <h2>Contact us</h2>
+    <p>Open the Contact button to see what visitors will see.</p>
   </div>
-  <script src="/widget.js" data-endpoint="{endpoint}"></script>
+  <script src="/widget.js" data-endpoint="{endpoint}" data-preview="{str(preview_only).lower()}"></script>
 </body>
 </html>"""
         return HTMLResponse(content=demo_html)
@@ -1167,7 +1299,7 @@ def create_app(
 
     @fastapi_app.post(
         "/w/{workspace_id}/intake",
-        response_model=IntakeResponse,
+        response_model=IntakeReceipt | IntakeResponse,
         dependencies=[Depends(_rate_limit_intake)],
     )
     def workspace_intake(
@@ -1177,17 +1309,35 @@ def create_app(
         response: Response,
         force_reprocess: bool = Query(default=False),
         sync: bool = Query(default=False),
-    ) -> IntakeResponse:
+    ) -> IntakeReceipt | IntakeResponse:
+        _enforce_public_sandbox_intake_guard(request, workspace_id)
         if request.app.state.repo.get_workspace(workspace_id) is None:
-            raise HTTPException(status_code=404, detail=f"Workspace '{workspace_id}' not found")
-        return _ingest_for_workspace(
-            request,
-            response,
-            payload,
-            workspace_id=workspace_id,
-            force_reprocess=force_reprocess,
-            sync=sync,
-        )
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        if _extract_bearer_or_api_key(request):
+            if _resolve_workspace_auth(request) != workspace_id:
+                raise HTTPException(403, "Wrong workspace for this key")
+            if payload.source in {"website_form","embed_widget","google_forms"} and payload.external_id:
+                payload = payload.model_copy(update={"metadata": {**payload.metadata,"adapter":"workspace_form"}})
+            if sync or force_reprocess:
+                _limit_operations(request, workspace_id)
+            return _ingest_for_workspace(
+                request, response, payload, workspace_id=workspace_id,
+                force_reprocess=force_reprocess, sync=sync,
+            )
+        if sync or force_reprocess:
+            raise HTTPException(401, "A workspace key is required for inline processing or replay")
+        if payload.source not in {"website_form", "embed_widget", "google_forms"}:
+            raise HTTPException(422, "Public intake accepts form submissions only")
+        if not payload.external_id:
+            payload = payload.model_copy(update={"external_id": "form_" + secrets.token_hex(16)})
+        # Drop browser-provided metadata. A setup preview can only opt out of live actions.
+        metadata = {"adapter": "workspace_form"}
+        if payload.source == "embed_widget" and payload.metadata.get("submitted_from") == "ui_test_cta":
+            metadata["submitted_from"] = "ui_test_cta"
+        payload = payload.model_copy(update={"metadata": metadata})
+        result = _pipeline(request).ingest_event(payload, async_mode=True, workspace_id=workspace_id)
+        response.status_code = 202
+        return IntakeReceipt(event_id=result.event_id, status="queued" if not result.duplicate else "accepted")
 
     @fastapi_app.post(
         "/w/{workspace_id}/webhooks/github",
@@ -1207,9 +1357,15 @@ def create_app(
             description="Execute triage synchronously inline and return 200 OK.",
         ),
     ) -> IntakeResponse | AdapterIgnoredResponse:
+        return await asyncio.to_thread(
+            handle_workspace_github, workspace_id, request, response, force_reprocess, sync, await request.body()
+        )
+
+    def handle_workspace_github(workspace_id, request, response, force_reprocess, sync, raw_body):
+        _enforce_public_sandbox_intake_guard(request, workspace_id)
         repo_store: EventRepository = request.app.state.repo
         if repo_store.get_workspace(workspace_id) is None:
-            raise HTTPException(status_code=404, detail=f"Workspace '{workspace_id}' not found")
+            raise HTTPException(status_code=404, detail="Workspace not found")
 
         conn = repo_store.get_workspace_connector(workspace_id, "github")
         if conn is None or not conn.enabled:
@@ -1238,7 +1394,6 @@ def create_app(
                 detail="GitHub webhook secret is not configured for this workspace.",
             )
 
-        raw_body = await request.body()
         verify_github_signature(
             secret=secret,
             raw_body=raw_body,
@@ -1287,9 +1442,9 @@ def create_app(
                 )
 
         try:
-            normalized = parse_github_webhook(event_type, payload)
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+            normalized = parse_github_webhook(event_type, payload, request.headers.get("X-GitHub-Delivery"))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid inbound payload") from exc
 
         if isinstance(normalized, AdapterIgnoredResponse):
             repo_store.update_connector_sync_state(
@@ -1333,7 +1488,11 @@ def create_app(
     @fastapi_app.post(
         "/webhooks/intake",
         response_model=IntakeResponse,
-        dependencies=[Depends(_rate_limit_intake), Depends(_require_webhook_auth)],
+        dependencies=[
+            Depends(_require_public_sandbox_intake_write),
+            Depends(_rate_limit_intake),
+            Depends(_require_webhook_auth),
+        ],
     )
     def webhook_intake(
         payload: IntakeEventRequest,
@@ -1360,7 +1519,10 @@ def create_app(
     @fastapi_app.post(
         "/webhooks/github",
         response_model=IntakeResponse | AdapterIgnoredResponse,
-        dependencies=[Depends(_rate_limit_intake)],
+        dependencies=[
+            Depends(_require_public_sandbox_intake_write),
+            Depends(_rate_limit_intake),
+        ],
     )
     async def webhook_github(
         request: Request,
@@ -1374,9 +1536,16 @@ def create_app(
             description="Execute triage synchronously inline and return 200 OK.",
         ),
     ) -> IntakeResponse | AdapterIgnoredResponse:
-        raw_body = await request.body()
+        return await asyncio.to_thread(
+            handle_github, request, response, force_reprocess, sync, await request.body()
+        )
+
+    def handle_github(request, response, force_reprocess, sync, raw_body):
+        settings = request.app.state.settings
+        if settings.app_env == "production" and not settings.github_webhook_secret:
+            raise HTTPException(503, "Host GitHub webhook disabled until configured")
         verify_github_signature(
-            secret=request.app.state.settings.github_webhook_secret,
+            secret=settings.github_webhook_secret,
             raw_body=raw_body,
             signature_header=request.headers.get("X-Hub-Signature-256", ""),
         )
@@ -1392,9 +1561,9 @@ def create_app(
 
         event_type = request.headers.get("X-GitHub-Event", "").strip()
         try:
-            normalized = parse_github_webhook(event_type, payload)
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+            normalized = parse_github_webhook(event_type, payload, request.headers.get("X-GitHub-Delivery"))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid inbound payload") from exc
 
         if isinstance(normalized, AdapterIgnoredResponse):
             return normalized
@@ -1411,10 +1580,13 @@ def create_app(
     @fastapi_app.post(
         "/webhooks/email",
         response_model=IntakeResponse,
-        dependencies=[Depends(_rate_limit_intake), Depends(_require_webhook_auth)],
+        dependencies=[
+            Depends(_require_public_sandbox_intake_write),
+            Depends(_rate_limit_intake),
+            Depends(_require_webhook_auth),
+        ],
     )
-    def webhook_email(
-        payload: dict[str, Any],
+    async def webhook_email(
         request: Request,
         response: Response,
         force_reprocess: bool = Query(
@@ -1426,10 +1598,14 @@ def create_app(
             description="Execute triage synchronously inline and return 200 OK.",
         ),
     ) -> IntakeResponse:
+        return await asyncio.to_thread(handle_email,request,response,force_reprocess,sync,await request.body())
+
+    def handle_email(request, response, force_reprocess, sync, raw):
+        payload = decode_email_payload(request.headers.get("content-type",""),raw)
         try:
             normalized = parse_email_webhook(payload)
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid inbound payload") from exc
 
         return _ingest_for_workspace(
             request,
@@ -1439,6 +1615,36 @@ def create_app(
             force_reprocess=force_reprocess,
             sync=sync,
         )
+
+    @fastapi_app.exception_handler(InvalidStateTransitionError)
+    async def review_conflict(request, exc):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @fastapi_app.get("/inbox", dependencies=[Depends(_resolve_workspace_auth)])
+    def inbox_page(request: Request, status: EventStatus | None = None,
+                   intent: IntentType | None = None, search: str = Query("", max_length=200),
+                   before: str | None = Query(None, max_length=64), limit: int = Query(50, ge=1, le=100)):
+        return _pipeline(request).repo.inbox_page(_ws(request),status,intent,search,before,limit)
+
+    def provider_label(request):
+        ws_id = _ws(request)
+        if ws_id == "default":
+            return _pipeline(request).triager.provider_name
+        ws = getattr(request.state, "workspace", None) or resolved_repo.get_workspace(ws_id)
+        try:
+            settings = _tenant_settings_from_workspace(ws)
+        except ValueError:
+            return "Configuration unavailable"
+        if settings.llm_provider == "fallback":
+            return "deterministic_fallback"
+        return f"{settings.llm_provider}:{settings.llm_model}"
+
+    @fastapi_app.get("/inbox/counts", dependencies=[Depends(_resolve_workspace_auth)])
+    def inbox_counts(request: Request):
+        ws_id = _ws(request)
+        return dict(_pipeline(request).repo.inbox_counts(ws_id), active_triage_provider=provider_label(request),
+                    actor=getattr(request.state,"actor",None),
+                    reviewer=getattr(request.state,"reviewer",False))
 
     @fastapi_app.get(
         "/events",
@@ -1454,7 +1660,7 @@ def create_app(
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> EventListResponse:
-        items, total = request.app.state.repo.list_events(
+        items, total = _pipeline(request).repo.list_events(
             status=event_status,
             intent=intent,
             search=search,
@@ -1470,11 +1676,19 @@ def create_app(
         dependencies=[Depends(_resolve_workspace_auth)],
     )
     async def stream_events(request: Request) -> StreamingResponse:
-        broadcaster_obj: EventBroadcaster = request.app.state.broadcaster
+        broadcaster_obj = (request.app.state.demo.stream if getattr(request.state, "sandbox_readonly", False)
+                           else request.app.state.broadcaster)
+        reviewer = getattr(request.state, "reviewer_key_hash", None)
+        workspace = _ws(request)
+
+        def can_read():
+            return reviewer_is_active(resolved_repo, workspace, reviewer)
+
         return StreamingResponse(
             broadcaster_obj.sse_stream(
                 is_disconnected=request.is_disconnected,
-                workspace_id=_ws(request),
+                workspace_id=workspace,
+                can_read=can_read if reviewer else None,
             ),
             media_type="text/event-stream",
             headers={
@@ -1505,10 +1719,15 @@ def create_app(
         request: Request,
         payload: ApproveRequest | None = Body(default=None),
     ) -> EventDetailResponse:
+        payload = payload or ApproveRequest()
+        if request.app.state.settings.app_env == "production" and not payload.review_version:
+            raise HTTPException(428, "Reload the draft before approving")
+        if getattr(request.state, "actor", None):
+            payload = payload.model_copy(update={"reviewer": request.state.actor})
         try:
             return _pipeline(request).approve_event(
                 event_id,
-                payload or ApproveRequest(),
+                payload,
                 workspace_id=_ws(request),
             )
         except EventNotFoundError as exc:
@@ -1526,10 +1745,15 @@ def create_app(
         request: Request,
         payload: RejectRequest | None = Body(default=None),
     ) -> EventDetailResponse:
+        payload = payload or RejectRequest()
+        if request.app.state.settings.app_env == "production" and not payload.review_version:
+            raise HTTPException(428, "Reload the draft before rejecting")
+        if getattr(request.state, "actor", None):
+            payload = payload.model_copy(update={"reviewer": request.state.actor})
         try:
             return _pipeline(request).reject_event(
                 event_id,
-                payload or RejectRequest(),
+                payload,
                 workspace_id=_ws(request),
             )
         except EventNotFoundError as exc:
@@ -1540,7 +1764,7 @@ def create_app(
     @fastapi_app.post(
         "/events/{event_id}/replay",
         response_model=IntakeResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def replay_event(
         event_id: EventIdParam,
@@ -1561,7 +1785,7 @@ def create_app(
     @fastapi_app.post(
         "/retry-failed",
         response_model=RetryFailedResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def retry_failed(
         request: Request,
@@ -1601,7 +1825,7 @@ def create_app(
     @fastapi_app.post(
         "/dlq/requeue-all",
         response_model=DLQRequeueAllResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def requeue_all_dlq(
         request: Request,
@@ -1639,7 +1863,7 @@ def create_app(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
     ) -> KnowledgeBaseStatusResponse:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         return kb.get_status(preview_limit=limit, workspace_id=_ws(request))
@@ -1647,10 +1871,10 @@ def create_app(
     @fastapi_app.post(
         "/knowledge-base/reindex",
         response_model=ReindexResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def reindex_knowledge_base(request: Request) -> ReindexResponse:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         return kb.reindex(workspace_id=_ws(request), sync_from_disk=False)
@@ -1661,7 +1885,7 @@ def create_app(
         dependencies=[Depends(_resolve_workspace_auth)],
     )
     def list_knowledge_base_docs(request: Request) -> KBDocListResponse:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         return kb.list_docs(workspace_id=_ws(request))
@@ -1676,7 +1900,7 @@ def create_app(
         payload: KBDocCreateRequest,
         request: Request,
     ) -> KBDocMutationResponse:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         try:
@@ -1692,7 +1916,7 @@ def create_app(
         dependencies=[Depends(_resolve_workspace_auth)],
     )
     def get_knowledge_base_doc(filename: str, request: Request) -> KBDocDetail:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         try:
@@ -1712,7 +1936,7 @@ def create_app(
         payload: KBDocWriteRequest,
         request: Request,
     ) -> KBDocMutationResponse:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         try:
@@ -1726,7 +1950,7 @@ def create_app(
         dependencies=[Depends(_resolve_workspace_auth)],
     )
     def delete_knowledge_base_doc(filename: str, request: Request) -> KBDocDeleteResponse:
-        kb: KnowledgeBaseIndex | None = request.app.state.kb_index
+        kb: KnowledgeBaseIndex | None = _knowledge(request)
         if kb is None:
             raise HTTPException(status_code=501, detail="Knowledge base index is not configured")
         try:
@@ -1745,15 +1969,15 @@ def create_app(
         ws_id = _ws(request)
         with request.app.state.runtime_lock:
             if ws_id == "default":
-                return _runtime_settings_snapshot(
-                    request.app.state.settings,
-                    request.app.state.triager,
-                )
+                settings = request.app.state.settings
+                if getattr(request.state, "sandbox_readonly", False):
+                    settings = Settings(llm_provider="fallback", llm_base_url="", llm_model="")
+                return _runtime_settings_snapshot(settings, _pipeline(request).triager)
             ws = request.app.state.repo.get_workspace(ws_id)
             if ws is None:
                 raise HTTPException(status_code=404, detail=f"Workspace '{ws_id}' not found")
             ws_settings = _tenant_settings_from_workspace(ws)
-            temp_triager = Triager(build_llm_provider(ws_settings))
+            temp_triager = Triager(metered_provider(ws_settings, ws_id))
             try:
                 return _runtime_settings_snapshot(ws_settings, temp_triager)
             finally:
@@ -1805,15 +2029,13 @@ def create_app(
             )
 
             next_api_key = cur.llm_api_key
+            if (next_base_url != cur.llm_base_url or next_provider != cur.llm_provider) and not payload.llm_api_key:
+                next_api_key = ""
             next_anth_key = cur.anthropic_api_key
             next_gem_key = cur.gemini_api_key
 
             if payload.clear_api_key:
-                next_api_key = ""
-                if next_provider == "anthropic":
-                    next_anth_key = ""
-                elif next_provider == "gemini":
-                    next_gem_key = ""
+                next_api_key = next_anth_key = next_gem_key = ""
             elif payload.llm_api_key is not None and payload.llm_api_key.strip():
                 entered = payload.llm_api_key.strip()
                 next_api_key = entered
@@ -1835,7 +2057,10 @@ def create_app(
             )
 
             try:
-                new_triager = Triager(build_llm_provider(updated_settings))
+                new_triager = Triager(
+                    metered_provider(updated_settings, _ws(request)),
+                    max_body_chars=updated_settings.llm_max_body_chars,
+                )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1874,7 +2099,7 @@ def create_app(
     @fastapi_app.post(
         "/settings/runtime/test",
         response_model=RuntimeTestResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def test_runtime_settings(
         request: Request,
@@ -1898,7 +2123,7 @@ def create_app(
                     allow_private_webhooks=host_settings.allow_private_webhooks,
                 )
                 if draft.llm_base_url and draft.llm_base_url.strip()
-                else cur.llm_base_url
+                else normalize_openai_base_url(cur.llm_base_url)
             )
             test_model = (
                 draft.llm_model.strip()
@@ -1916,6 +2141,8 @@ def create_app(
                 else cur.llm_reasoning_effort
             )
             raw_key = draft.llm_api_key.strip() if draft.llm_api_key else ""
+            if not raw_key and (test_base_url != cur.llm_base_url or test_provider_mode != cur.llm_provider):
+                cur = replace(cur, llm_api_key="", anthropic_api_key="", gemini_api_key="")
             test_settings = replace(
                 cur,
                 llm_provider=test_provider_mode,
@@ -1934,7 +2161,10 @@ def create_app(
 
         probe_triager: Triager | None = None
         try:
-            probe_triager = Triager(build_llm_provider(test_settings))
+            probe_triager = Triager(
+                metered_provider(test_settings, _ws(request)),
+                max_body_chars=test_settings.llm_max_body_chars,
+            )
             probe_req = IntakeEventRequest(
                 source="byok_healthcheck",
                 external_id="runtime_connection_test",
@@ -1945,18 +2175,22 @@ def create_app(
             )
             result = probe_triager.triage(probe_req)
             return RuntimeTestResponse(
-                ok=True,
+                ok=not bool(result.fallback_reason),
                 provider=result.provider,
                 model_used=result.usage.model_used or result.provider,
                 latency_ms=result.latency_ms,
                 total_tokens=result.usage.total_tokens,
-                message=f"Connected cleanly ({result.decision.intent}, {result.latency_ms:.1f} ms).",
+                message=result.fallback_reason or f"Connected cleanly ({result.decision.intent}, {result.latency_ms:.1f} ms).",
             )
         except Exception as exc:  # noqa: BLE001
-            err_text = str(exc)
-            for secret in (test_settings.llm_api_key, test_settings.anthropic_api_key, test_settings.gemini_api_key):
-                if secret:
-                    err_text = err_text.replace(secret, "[REDACTED]")
+            err_text = redact_provider_secrets(
+                str(exc),
+                extra_secrets=(
+                    test_settings.llm_api_key,
+                    test_settings.anthropic_api_key,
+                    test_settings.gemini_api_key,
+                ),
+            )
             return RuntimeTestResponse(
                 ok=False,
                 provider=test_settings.llm_provider,
@@ -1968,6 +2202,19 @@ def create_app(
         finally:
             if probe_triager is not None:
                 probe_triager.close()
+
+    @fastapi_app.post(
+        "/admin/sandbox/reset",
+        dependencies=[Depends(_require_strict_admin_403)],
+    )
+    def admin_reset_sandbox(request: Request) -> dict[str, Any]:
+        """Prune non-curated events from 'default' and restore any missing demo seed events."""
+        summary = reset_default_sandbox(request.app.state.pipeline, request.app.state.repo)
+        return {
+            "reset": True,
+            "pruned": summary["pruned"],
+            "total_events": summary["total_events"],
+        }
 
     @fastapi_app.get(
         "/feedback-examples",
@@ -1990,15 +2237,15 @@ def create_app(
     @fastapi_app.post(
         "/connectors/gmail/test",
         response_model=GmailTestResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
-    async def test_gmail_connector(request: Request) -> GmailTestResponse:
+    def test_gmail_connector(request: Request) -> GmailTestResponse:
         ws_id = _ws(request)
         poller, from_db = _build_workspace_gmail_poller(ws_id)
         request.app.state.worker.reset_gmail_backoff(ws_id)
         repo_store: EventRepository = request.app.state.repo
         try:
-            result = await asyncio.to_thread(poller.test_connection)
+            result = poller.test_connection()
             if from_db:
                 repo_store.update_connector_sync_state(
                     ws_id,
@@ -2026,9 +2273,9 @@ def create_app(
     @fastapi_app.post(
         "/connectors/gmail/sync",
         response_model=GmailSyncSummary,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
-    async def sync_gmail_inbox(
+    def sync_gmail_inbox(
         request: Request,
         limit: int | None = Query(default=None, ge=1, le=100),
         sync: bool = Query(
@@ -2042,8 +2289,7 @@ def create_app(
         repo_store: EventRepository = request.app.state.repo
         try:
             async_override = False if sync else None
-            summary = await asyncio.to_thread(
-                poller.sync_once,
+            summary = poller.sync_once(
                 limit=limit,
                 async_mode=async_override,
             )
@@ -2051,8 +2297,8 @@ def create_app(
                 repo_store.update_connector_sync_state(
                     ws_id,
                     "gmail",
-                    last_status="connected",
-                    last_error="",
+                    last_status="error" if summary.failed else "connected",
+                    last_error=f"{summary.failed} messages failed. Retry sync." if summary.failed else "",
                     last_sync_at=utc_now_iso(),
                 )
             return summary
@@ -2080,11 +2326,21 @@ def create_app(
         ws_id = _ws(request)
         rows = {
             rec.connector_type: rec
-            for rec in request.app.state.repo.list_workspace_connectors(ws_id)
+            for rec in _pipeline(request).repo.list_workspace_connectors(ws_id)
         }
         host_settings: Settings = request.app.state.settings
         cipher: SecretCipher = request.app.state.secret_cipher
         ordered_types: tuple[ConnectorType, ...] = ("forms", "github", "gmail")
+        if getattr(request.state, "sandbox_readonly", False):
+            # Do not decrypt host secrets or publish addresses and error history to visitors.
+            return ConnectorsListResponse(
+                workspace_id=ws_id, sandbox_readonly=True, actions_dry_run=True,
+                outbound_email_live=False,
+                items=[ConnectorStatusItem(
+                    connector_type=kind, enabled=False, configured=False,
+                    webhook_url=_connector_webhook_url(ws_id, kind),
+                ) for kind in ordered_types],
+            )
         items = [
             _build_connector_status_item(
                 ws_id=ws_id,
@@ -2095,13 +2351,29 @@ def create_app(
             )
             for ctype in ordered_types
         ]
+        sender = rows.get("resend")
+        enabled = bool(sender and sender.enabled and sender.encrypted_secrets)
         return ConnectorsListResponse(
+            resend_sender=_safe_json_dict(sender.config_json).get("from_address") if sender else None,
+            resend_enabled=enabled,
             workspace_id=ws_id,
             sandbox_readonly=bool(getattr(request.state, "sandbox_readonly", False)),
             actions_dry_run=host_settings.actions_dry_run,
-            outbound_email_live=_outbound_email_live(host_settings, ws_id),
+            outbound_email_live=_outbound_email_live(host_settings, ws_id) or (enabled and not host_settings.actions_dry_run),
             items=items,
         )
+
+    @fastapi_app.put("/connectors/resend", dependencies=[Depends(_limit_operations)])
+    def configure_sender(request: Request, payload: ResendSettings):
+        ws = _ws(request)
+        if ws == "default":
+            raise HTTPException(400, "Use host settings for the default workspace")
+        if resolved_cipher.uses_ephemeral_key:
+            raise HTTPException(409, "Set ENCRYPTION_KEY before configuring a sender")
+        resolved_repo.upsert_workspace_connector(ws,"resend",payload.enabled,
+            json.dumps({"from_address":payload.from_address}),resolved_cipher.encrypt_str(payload.api_key),
+            last_status="configured",last_error="")
+        return {"from_address":payload.from_address,"live":payload.enabled and pipeline.delivery.allow_tenant_mail}
 
     @fastapi_app.put(
         "/connectors/github",
@@ -2164,7 +2436,7 @@ def create_app(
     @fastapi_app.post(
         "/connectors/github/test",
         response_model=GitHubTestResponse,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def send_signed_github_test(request: Request) -> GitHubTestResponse:
         ws_id = _ws(request)
@@ -2222,6 +2494,7 @@ def create_app(
         if isinstance(normalized, AdapterIgnoredResponse):
             raise HTTPException(status_code=500, detail="Unexpected ignored sample test issue")
 
+        normalized.metadata["submitted_from"] = "github_test"
         result = _ingest_for_workspace(
             request,
             None,
@@ -2229,15 +2502,9 @@ def create_app(
             workspace_id=ws_id,
             sync=True,
         )
-        repo_store.update_connector_sync_state(
-            ws_id,
-            "github",
-            last_status="connected",
-            last_error="",
-            last_sync_at=utc_now_iso(),
-        )
+        # A synthetic signature test cannot establish live webhook connectivity.
         return GitHubTestResponse(
-            ok=True,
+            ok=result.outcome == "triaged",
             signature_verified=True,
             event_id=result.event_id,
             status=result.status,
@@ -2373,10 +2640,10 @@ def create_app(
         request: Request,
     ) -> ConnectorDeleteResponse:
         cleaned = connector_type.strip().lower()
-        if cleaned not in {"github", "gmail"}:
+        if cleaned not in {"github", "gmail", "resend"}:
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported connector type '{connector_type}'; expected 'github' or 'gmail'.",
+                detail=f"Unsupported connector type '{connector_type}'; expected 'github', 'gmail' or 'resend'.",
             )
         ws_id = _ws(request)
         deleted = request.app.state.repo.delete_workspace_connector(ws_id, cleaned)
@@ -2394,31 +2661,35 @@ def create_app(
         dependencies=[Depends(_resolve_workspace_auth)],
     )
     def get_metrics(request: Request) -> MetricsResponse:
-        return _pipeline(request).get_metrics(
+        ws = _ws(request)
+        store = _pipeline(request).repo
+        metrics = store.get_metrics(
+            active_triage_provider=provider_label(request),
             worker_status=request.app.state.worker.status_snapshot(),
-            workspace_id=_ws(request),
+            workspace_id=ws,
         )
+        return metrics.model_copy(update=store.review_metrics(ws))
 
     @fastapi_app.post(
         "/evals/run",
         response_model=EvalReport,
-        dependencies=[Depends(_resolve_workspace_auth)],
+        dependencies=[Depends(_limit_operations)],
     )
     def run_eval_benchmark(
         request: Request,
         use_active_provider: bool = Query(default=False),
     ) -> EvalReport:
-        cur: Settings = request.app.state.settings
-        eval_settings = cur if use_active_provider else replace(cur, llm_provider="fallback")
-        runner = EvalRunner(
-            provider=(
-                request.app.state.triager.provider
-                if use_active_provider
-                else build_llm_provider(eval_settings)
-            ),
-            settings=eval_settings,
-        )
-        return runner.run()
+        settings = request.app.state.settings
+        if use_active_provider and _ws(request) != "default":
+            settings = _tenant_settings_from_workspace(resolved_repo.get_workspace(_ws(request)))
+        if not use_active_provider:
+            settings = replace(settings, llm_provider="fallback")
+        provider = metered_provider(settings, _ws(request))
+        try:
+            # All workspaces run the same examples. Never supply host documents to a tenant provider.
+            return EvalRunner(provider=provider, settings=settings, kb_dir="evals/reference").run()
+        finally:
+            provider.close()
 
     return fastapi_app
 

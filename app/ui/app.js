@@ -21,34 +21,34 @@
       source: "website_form",
       external_id: function () { return "lead_" + Math.floor(1000 + Math.random() * 9000); },
       sender_name: "Maya Lin",
-      sender_email: "maya@veridianlabs.ai",
-      subject: "FastAPI + React Customer Onboarding Automation",
-      body: "Hi team, we need to build a production customer onboarding and document triage portal. Our allocated budget is $20k - $28k and we want to launch within 6 weeks. Can we schedule a scoping call?",
+      sender_email: "maya@example.invalid",
+      subject: "A welcome process for new customers",
+      body: "Hi, we want to send new customers a welcome email and collect their forms automatically. Our budget is $20k and we launch in 6 weeks. Can we book a call?",
     },
     bug: {
       endpoint: "/webhooks/intake",
       source: "support_portal",
       external_id: function () { return "inc_" + Math.floor(1000 + Math.random() * 9000); },
       sender_name: "Marcus Vance",
-      sender_email: "marcus@finscale.io",
-      subject: "URGENT: Production webhook endpoint returning HTTP 500",
-      body: "Since 09:15 UTC our production checkout webhooks are failing with HTTP 500 errors and timeouts across all EU customers. This is a P0 blocker—please investigate ASAP.",
+      sender_email: "marcus@example.invalid",
+      subject: "URGENT: Customers can’t complete checkout",
+      body: "Our checkout has been down since this morning. Every order gives an error and customers can’t pay. Can you help us fix this urgently?",
     },
     partnership: {
       endpoint: "/webhooks/intake",
       source: "email",
       external_id: function () { return "part_" + Math.floor(1000 + Math.random() * 9000); },
       sender_name: "Sophia Alverez",
-      sender_email: "sophia@cloudsync.dev",
-      subject: "Co-marketing & Integration Partnership for Q2",
-      body: "Hello! I head strategic partnerships at CloudSync. We have 4,000+ B2B teams and would love to explore a native webhook integration and co-marketing webinar in Q2.",
+      sender_email: "sophia@example.invalid",
+      subject: "Hosting a workshop together",
+      body: "Hello! We’d love to explore a partnership and host an online workshop for our customers together. Would you be interested?",
     },
     spam: {
       endpoint: "/webhooks/intake",
       source: "website_form",
       external_id: function () { return "spam_" + Math.floor(1000 + Math.random() * 9000); },
       sender_name: "Growth King",
-      sender_email: "promo@rankfast-seo.biz",
+      sender_email: "promo@example.invalid",
       subject: "Rank #1 on Google overnight + guaranteed crypto ROI",
       body: "I noticed your website is not ranking on Google! Buy 50,000 guaranteed backlinks and join our crypto trading bot for 400% returns. https://example.invalid/a https://example.invalid/b Click unsubscribe here.",
     },
@@ -66,7 +66,7 @@
       source: "inbound_email",
       external_id: function () { return "msg-" + Math.floor(10000 + Math.random() * 89999) + "@atlasops.io"; },
       sender_name: "Samira Khan",
-      sender_email: "samira@atlasops.io",
+      sender_email: "samira@example.invalid",
       subject: "Re: Automation Retainer & SLA Pricing",
       body: "Hi team, we want to kick off an AI workflow automation build next month. Budget is $30k and we'd like discovery call availability.\n\nOn Mon, May 4, 2026 at 09:00 AM SiftPane <hello@siftpane.dev> wrote:\n> Thanks for reaching out! Share your timeline when ready.",
     },
@@ -82,7 +82,8 @@
 
   var SOURCE_LABELS = {
     gmail_imap: "Gmail",
-    embed_widget: "Widget",
+    embed_widget: "Contact button",
+    google_forms: "Google Forms",
     github_issue: "GitHub",
     inbound_email: "Email",
     email: "Email",
@@ -103,7 +104,19 @@
     internalNoteText: "",
     originalAiReply: "",
     metrics: null,
-    evalAccuracyLabel: "100.0%",
+    evalAccuracyLabel: "Not evaluated",
+    detailGeneration: 0,
+    listGeneration: 0,
+    metricsGeneration: 0,
+    cursors: [],
+    nextCursor: null,
+    pageFilter: null,
+    streamOnline: false,
+    streamFailures: 0,
+    accessExpired: false,
+    edits: new Map(),
+    reviewing: false,
+    rejection: null,
     kbDocs: [],
     activeKbFilename: null,
     lastSubmittedReq: null,
@@ -113,7 +126,6 @@
     workspaceId: "default",
     workspaceApiKey: "",
     workspaceName: "Public Sandbox",
-    pendingCreatedWs: null,
     formsTab: "widget",
     connectorsData: null,
     sandboxReadonly: false,
@@ -173,7 +185,7 @@
   function priorityBadgeHtml(priority) {
     if (!priority) return "";
     if (priority === "high") {
-      return '<span class="badge badge-priority-high"><span class="dot dot-red"></span>High Priority</span>';
+      return '<span class="badge badge-priority-high"><span class="dot dot-red"></span>High priority</span>';
     }
     if (priority === "medium") {
       return '<span class="badge badge-priority-medium"><span class="dot dot-amber"></span>Medium</span>';
@@ -189,7 +201,7 @@
     var el = $("toast");
     var effectiveVariant = variant || "ok";
     var timeoutMs = 4200;
-    if (typeof msg === "string" && msg.indexOf("Public sandbox is read-only") !== -1) {
+    if (typeof msg === "string" && msg.toLowerCase().indexOf("public sandbox is read-only") !== -1) {
       effectiveVariant = "warn";
       timeoutMs = 6500;
     }
@@ -203,7 +215,7 @@
 
   function workspaceAuthHeaders(baseHeaders) {
     var headers = Object.assign({}, baseHeaders || {});
-    if (state.workspaceId && state.workspaceId !== "default" && state.workspaceApiKey) {
+    if (state.workspaceApiKey) {
       headers["X-API-Key"] = state.workspaceApiKey;
       headers["X-Workspace-Id"] = state.workspaceId;
     }
@@ -212,6 +224,7 @@
 
   function apiJson(url, opts) {
     var reqOpts = Object.assign({}, opts || {});
+    var session = state.workspaceApiKey;
     if (url !== "/workspaces") {
       reqOpts.headers = workspaceAuthHeaders(reqOpts.headers);
     }
@@ -233,6 +246,11 @@
             });
           }
           return res.json().catch(function () { return {}; }).then(function (data) {
+            if (session !== state.workspaceApiKey) {
+              var stale = new Error("This request belongs to the previous workspace.");
+              stale.status = 409;
+              throw stale;
+            }
             if (!res.ok) {
               var detail = typeof data.detail === "string"
                 ? data.detail
@@ -266,7 +284,7 @@
 
   function saveWorkspaceCredentials(wsId, apiKey, name) {
     state.workspaceId = wsId || "default";
-    state.workspaceApiKey = wsId && wsId !== "default" ? (apiKey || "") : "";
+    state.workspaceApiKey = apiKey || "";
     state.workspaceName = name || (state.workspaceId === "default" ? "Public Sandbox" : state.workspaceId);
     try {
       if (state.workspaceId === "default") {
@@ -283,19 +301,141 @@
     }
   }
 
+  const STATUS_NAMES = {
+    needs_approval: "To review", queued: "Queued", processing: "In progress",
+    approved: "Approved", rejected: "Rejected", processed: "Spam", failed: "Failed",
+    dead_letter: "Needs attention", dry_run: "Simulated", executed: "Accepted",
+    uncertain: "Check receipt", pending: "Waiting", in_progress: "In progress"
+  };
+
+  function providerName(name) {
+    if (!name || name === "deterministic_fallback" || name === "fallback") return "Built-in rules";
+    return name.split(":").slice(1).join(":") || name.replaceAll("_", " ");
+  }
+
+  function docTitle(name) {
+    const label = String(name || "").replace(/\.md\b/i, "").replaceAll("_", " ").replaceAll("#", " · ");
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
+
+  function openSource(key, focus) {
+    state.source = key || "";
+    $("sourceList").hidden = Boolean(key);
+    $("sourcesBack").hidden = !key;
+    document.querySelectorAll(".setup-pane").forEach(el => { el.hidden = el.id !== "setup-" + key; });
+    $("setupPrivate").hidden = !state.sandboxReadonly || !["gmail","github","sender"].includes(key);
+    $("viewWidget").scrollTop = 0;
+    if (key === "forms") refreshWidgetSnippet();
+    if (focus) $(key ? "setup-" + key : "sourceList").querySelector("h1").focus({preventScroll:true});
+  }
+
+  const formGuides = {
+    widget: [
+      ["Copy the button code", "The code includes this workspace’s address. You don’t need an access key on your website."],
+      ["Add it to your website", "Paste it before the closing </body> tag or into the site’s footer code area. Publish your changes."],
+      ["Check your inbox", "Open the Contact button on your site and submit a test message. Look for it under All messages."]
+    ],
+    html: [
+      ["Choose a page", "Use this option for a visible contact form placed directly on a page."],
+      ["Paste the code", "Add the entire block to a custom HTML section that allows scripts. Publish the page."],
+      ["Submit a test", "Enter a fictional message on that page. Look for it under All messages."]
+    ],
+    webhook: [
+      ["Link a response sheet", "In Google Forms, save responses to a Google Sheet. Use the field names Name, Email, Subject and Message. Make Message required."],
+      ["Install the script", "In the response sheet, open Extensions → Apps Script. Paste the code and save it."],
+      ["Add a trigger", "Run onFormSubmit from the spreadsheet on form submit. Authorize the script, then submit the form and check All messages."]
+    ]
+  };
+
+  function applyWorkspaceAccess() {
+    const demo = state.sandboxReadonly;
+    $("appShell").classList.toggle("demo", demo);
+    $("sampleExample").hidden = !demo;
+    $("duplicateLastBtn").hidden = demo;
+    $("previewSandboxNotice").textContent = demo ? "Example only" : "Adds a test message";
+    $("settingsDemo").hidden = $("kbDemo").hidden = !demo;
+    $("kbEditorTextarea").readOnly = demo;
+    $("kbNewDocBtn").hidden = $("kbDeleteBtn").hidden = $("kbSaveBtn").hidden = demo;
+    $("dlqRequeueAllBtn").hidden = demo;
+    $("qualityCard").hidden = isReviewer();
+    $("analyticsRunEvalBtn").hidden = demo || isReviewer();
+    $("snippetBox").hidden = demo;
+    $("senderHost").hidden = state.workspaceId !== "default";
+    $("senderHost").textContent = demo ? "Use a private workspace to connect your own sending address." :
+      "The server owner manages the default sender.";
+    document.querySelectorAll("[data-private]").forEach(node => { node.disabled = demo; });
+    document.querySelectorAll("#settingsForm input, #settingsForm select, #saveSettingsBtn, #testConnectionBtn")
+      .forEach(node => { node.disabled = demo; });
+    $("sPreset").disabled = false;
+    $("setupPrivate").hidden = !demo || !["gmail","github","sender"].includes(state.source);
+    $("detailSendTestBtn").hidden = demo || isReviewer();
+    if (state.workspaceId === "default") {
+      $("workspaceIndicatorLabel").textContent = demo ? "Public demo" : "Default workspace";
+      $("demoCaption").textContent = demo ? "Sample messages only. Test in your own inbox." :
+        "Shared inbox. People with access can see messages here.";
+    }
+  }
+
+  function bindSetup() {
+    document.querySelectorAll("[data-create]").forEach(btn => { btn.onclick = openCreateWsModal; });
+    document.querySelectorAll("[data-open-source]").forEach(btn => {
+      btn.onclick = () => openSource(btn.dataset.openSource, true);
+    });
+    $("sourcesBack").onclick = () => {
+      const source = state.source;
+      openSource("");
+      document.querySelector('[data-open-source="' + source + '"]')?.focus();
+    };
+    $("draftMode").onclick = event => {
+      const mode = event.target.closest("[data-mode]")?.dataset.mode;
+      if (!mode || mode === state.mode) return;
+      if (mode === "external") {
+        if (state.savedOptions && state.savedOptions.llm_provider !== "fallback") {
+          fillOptions(state.savedOptions);
+        } else {
+          $("sPreset").value = "openai";
+          applyByokPreset("openai");
+        }
+      } else {
+        $("sProvider").value = "fallback";
+        showDraftMode(false);
+      }
+    };
+    $("sProvider").onchange = () => {
+      $("sPreset").value = "custom";
+      showDraftMode(true);
+    };
+    $("sClearKey").onchange = () => {
+      if ($("sClearKey").checked) {
+        $("sProvider").value = "fallback";
+        showDraftMode(false);
+      }
+    };
+    $("settingsForm").addEventListener("input", () => { $("settingsTestBanner").hidden = true; });
+    $("copyGhSecret").onclick = () => {
+      const value = $("ghSecretInput").value;
+      if (!value) return showToast("Generate a new secret first. Saved secrets stay hidden.", "warn");
+      navigator.clipboard.writeText(value).then(() => showToast("Secret copied. Paste it in GitHub.", "ok"))
+        .catch(() => showToast("Clipboard unavailable. Enter the same secret on both sites.", "warn"));
+    };
+  }
+
   function updateWorkspaceUiChrome() {
-    var isDefault = !state.workspaceId || state.workspaceId === "default";
+    var isDefault = !state.workspaceApiKey && state.workspaceId === "default";
     var bannerDismissed = false;
     try {
       bannerDismissed = localStorage.getItem("siftpane_banner_dismissed") === "true";
     } catch (_e) {
       bannerDismissed = false;
     }
+    state.sandboxReadonly = isDefault && document.body.dataset.demo === "true";
     $("sandboxBanner").hidden = !isDefault || bannerDismissed;
     $("workspaceIndicatorDot").className = isDefault ? "dot dot-gray" : "dot dot-green";
     $("workspaceIndicatorLabel").textContent = isDefault
       ? "Public Sandbox"
       : (state.workspaceName || state.workspaceId);
+    $("appShell").classList.toggle("reviewer", isReviewer());
+    applyWorkspaceAccess();
     refreshWidgetSnippet();
   }
 
@@ -303,33 +443,45 @@
     var activeWs = wsId || "default";
     var endpoint = origin + "/w/" + encodeURIComponent(activeWs) + "/intake";
     if (tab === "html") {
-      return [
-        '<form id="siftpane-contact-form">',
-        '  <input name="name" placeholder="Your name" required />',
-        '  <input name="email" type="email" placeholder="you@company.com" required />',
-        '  <input name="subject" placeholder="How can we help?" required />',
-        '  <textarea name="body" placeholder="Tell us about your project..." required></textarea>',
-        '  <button type="submit">Send Inquiry</button>',
-        "</form>",
-        "<script>",
-        'document.getElementById("siftpane-contact-form").addEventListener("submit", async function (e) {',
-        "  e.preventDefault();",
-        "  const fd = new FormData(e.target);",
-        '  await fetch("' + endpoint + '", {',
-        '    method: "POST",',
-        '    headers: { "Content-Type": "application/json" },',
-        "    body: JSON.stringify({",
-        '      source: "website_form",',
-        '      sender_name: fd.get("name"),',
-        '      sender_email: fd.get("email"),',
-        '      subject: fd.get("subject"),',
-        '      body: fd.get("body")',
-        "    })",
-        "  });",
-        "  e.target.reset();",
-        "});",
-        "</script>",
-      ].join("\n");
+      return `<form id="siftpane-contact-form">
+  <label>Name <input name="name" autocomplete="name" required></label>
+  <label>Email <input name="email" type="email" autocomplete="email" required></label>
+  <label>Subject <input name="subject" required></label>
+  <label>Message <textarea name="body" required></textarea></label>
+  <button type="submit">Send message</button>
+  <p role="status"></p>
+</form>
+<script>
+document.getElementById("siftpane-contact-form").addEventListener("submit", async function (e) {
+  e.preventDefault();
+  const form = e.target, fields = new FormData(form);
+  const submit = form.querySelector("button"), status = form.querySelector("[role=status]");
+  if (submit.disabled) return;
+  submit.disabled = true;
+  status.textContent = "Sending…";
+  try {
+    form.dataset.submissionId ||= crypto.randomUUID();
+    const response = await fetch("${endpoint}", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: "website_form", external_id: form.dataset.submissionId,
+        sender_name: fields.get("name"), sender_email: fields.get("email"),
+        subject: fields.get("subject"), body: fields.get("body")
+      })
+    });
+    if (response.status === 409) delete form.dataset.submissionId;
+    if (!response.ok || !(await response.json()).event_id) throw new Error();
+    delete form.dataset.submissionId;
+    form.reset();
+    status.textContent = "Thanks, we received your message.";
+  } catch {
+    status.textContent = "We couldn’t confirm delivery. Please try again.";
+  } finally {
+    submit.disabled = false;
+  }
+});
+</script>`;
     }
     if (tab === "webhook") {
       return [
@@ -337,13 +489,14 @@
         "// Google Apps Script (On Form Submit trigger):",
         "function onFormSubmit(e) {",
         "  var nv = e.namedValues || {};",
+        '  if (!nv["Message"] || !nv["Message"][0]) throw new Error("Add a required field named Message to the form.");',
         "  var payload = {",
         '    source: "google_forms",',
-        '    external_id: "gforms_" + Date.now(),',
+        '    external_id: "gforms_" + e.source.getId() + "_" + e.range.getSheet().getSheetId() + "_" + e.range.getRow(),',
         '    sender_name: (nv["Name"] && nv["Name"][0]) || null,',
         '    sender_email: (nv["Email"] && nv["Email"][0]) || null,',
         '    subject: (nv["Subject"] && nv["Subject"][0]) || "Google Form Submission",',
-        '    body: (nv["Message"] && nv["Message"][0]) || JSON.stringify(nv)',
+        '    body: nv["Message"][0]',
         "  };",
         '  UrlFetchApp.fetch("' + endpoint + '", {',
         '    method: "post",',
@@ -359,11 +512,16 @@
   function refreshWidgetSnippet() {
     var origin = window.location.origin;
     var activeWs = state.workspaceId || "default";
-    if ($("widgetEmbedCode")) {
-      $("widgetEmbedCode").textContent = buildFormsSnippet(state.formsTab, origin, activeWs);
-    }
+    $("widgetEmbedCode").textContent = state.sandboxReadonly ? "" : buildFormsSnippet(state.formsTab, origin, activeWs);
+    $("formSteps").innerHTML = formGuides[state.formsTab].map(([heading, description]) =>
+      "<li><strong>" + escapeHtml(heading) + "</strong><p>" + escapeHtml(description) + "</p></li>"
+    ).join("");
+    $("widgetExample").hidden = state.formsTab !== "widget";
+    $("formColumns").classList.toggle("single", state.formsTab !== "widget");
     document.querySelectorAll("#formsTabBar [data-forms-tab]").forEach(function (tabBtn) {
-      tabBtn.classList.toggle("active", tabBtn.getAttribute("data-forms-tab") === state.formsTab);
+      const selected = tabBtn.dataset.formsTab === state.formsTab;
+      tabBtn.classList.toggle("active", selected);
+      tabBtn.setAttribute("aria-pressed", String(selected));
     });
     if ($("ghWebhookUrlInput")) {
       var ghPath = activeWs !== "default"
@@ -372,16 +530,14 @@
       $("ghWebhookUrlInput").value = origin + ghPath;
     }
     var demoFrame = document.querySelector(".widget-preview-frame");
-    if (demoFrame) {
+    if (demoFrame && state.source === "forms" && state.formsTab === "widget") {
       var demoSrc = activeWs !== "default"
         ? "/widget/demo?workspace_id=" + encodeURIComponent(activeWs)
         : "/widget/demo";
       if (demoFrame.getAttribute("src") !== demoSrc) {
         demoFrame.setAttribute("src", demoSrc);
       }
-      if ($("widgetPreviewPathLabel")) {
-        $("widgetPreviewPathLabel").textContent = demoSrc;
-      }
+
     }
   }
 
@@ -393,11 +549,40 @@
     $("createWsNameInput").focus();
   }
 
+  function closeCreateWsModal() {
+    $("createWorkspaceModal").hidden = true;
+    $("createdWsKeyVal").value = "";
+    $("createdWsIdVal").value = "";
+  }
+
+  function resetSwitchWsInputs() {
+    if ($("switchWsIdInput")) {
+      $("switchWsIdInput").value = "";
+      $("switchWsIdInput").readOnly = true;
+    }
+    if ($("switchWsKeyInput")) {
+      $("switchWsKeyInput").value = "";
+      $("switchWsKeyInput").readOnly = true;
+    }
+  }
+
   function openSwitchWsModal() {
-    $("switchWsIdInput").value = state.workspaceId !== "default" ? state.workspaceId : "";
-    $("switchWsKeyInput").value = "";
+    resetSwitchWsInputs();
     $("switchWorkspaceModal").hidden = false;
-    $("switchWsIdInput").focus();
+  }
+
+  function closeSwitchWsModal() {
+    resetSwitchWsInputs();
+    $("switchWorkspaceModal").hidden = true;
+  }
+
+  function unlockReadonlyInputOnInteract(el) {
+    if (!el) return;
+    ["pointerdown", "focus", "keydown"].forEach(function (evtName) {
+      el.addEventListener(evtName, function () {
+        if (el.readOnly) el.readOnly = false;
+      });
+    });
   }
 
   function initWorkspaceSession() {
@@ -427,7 +612,68 @@
     }
   }
 
+  var controls = createReviewControls(apiJson, showToast, escapeHtml, currentReview,
+    handleSseFrame, function () { return state.workspaceId; });
+
+  function isReviewer() { return state.workspaceApiKey.startsWith("sp_review_"); }
+
   function reloadWorkspaceSession() {
+    controls.reset();
+    state.savedOptions = null;
+    state.activeKbFilename = null;
+    state.kbDocs = [];
+    $("kbEditorTextarea").value = "";
+    $("kbFileList").replaceChildren();
+    $("kbActiveFilename").textContent = "Select a document";
+    $("kbNewForm").reset();
+    $("rejectForm").reset();
+    $("reviewerName").value = "";
+    $("qualityResult").replaceChildren();
+    ["detailContainer", "analyticsKpiGrid", "statusSvgChart", "intentSvgChart", "reportDetails",
+      "dlqTableBody", "ghErrorBanner", "gmErrorBanner", "settingsMaskBadge", "settingsActiveProvider",
+      "ghSecretHint", "gmPasswordHint", "settingsTestBanner"].forEach(id => $(id).replaceChildren());
+    $("ghErrorBanner").hidden = $("gmErrorBanner").hidden = true;
+    state.draftReplyText = state.internalNoteText = state.originalAiReply = "";
+    $("settingsForm").reset();
+    showDraftMode(false);
+    $("settingsTestBanner").hidden = true;
+    $("githubConnectorForm").reset();
+    $("gmailConnectorForm").reset();
+    $("syncGmailBtn").hidden = true;
+    $("senderStatus").textContent = "";
+    const source = state.view === "widget" && !isReviewer() ? state.source : "";
+    if (source !== "forms" || state.formsTab !== "widget") $("widgetPreviewFrame").removeAttribute("src");
+    const preset = document.querySelector("[data-preset].active")?.dataset.preset || "project";
+    openSource("");
+    applyPreset(preset);
+    state.searchQuery = $("searchInput").value = "";
+    $("senderForm").reset();
+    $("senderCard").hidden = true;
+    $("sApiKey").value = "";
+    $("sApiKey").type = "password";
+    $("sClearKey").checked = false;
+    state.sandboxReadonly = false;
+    state.metricsGeneration++;
+    state.pageFilter = null;
+    state.streamOnline = false;
+    state.streamFailures = 0;
+    state.accessExpired = false;
+    syncPendingPolling(false);
+    state.evalInfo = null;
+    state.metrics = null;
+    $("appShell").classList.remove("reading");
+    if (isReviewer()) state.view = "inbox";
+    state.detailGeneration++;
+    state.listGeneration++;
+    state.edits.clear();
+    state.events = [];
+    state.evalAccuracyLabel = "Not evaluated";
+    state.lastSubmittedReq = null;
+    state.connectorsData = null;
+    state.rejection = null;
+    state.reviewing = false;
+    $("messageListPane").replaceChildren();
+    closeRejectModal();
     state.selectedEventId = null;
     state.selectedDetail = null;
     if ($("ghSecretInput")) $("ghSecretInput").value = "";
@@ -438,6 +684,7 @@
     if ($("gmTestResultBanner")) $("gmTestResultBanner").hidden = true;
     showEmptyDetail();
     updateWorkspaceUiChrome();
+    if (source) openSource(source);
     connectSse();
     loadHealthStatus();
     loadConnectors();
@@ -445,7 +692,8 @@
     loadEvents();
     if (state.view === "kb") loadKbDocs();
     if (state.view === "dlq") loadDlqTable();
-    if (state.view === "settings") loadRuntimeSettings();
+    if (state.view === "settings") { loadRuntimeSettings(); controls.loadTeam(); }
+    if (isReviewer()) setView("inbox");
   }
 
   /* Theme Persistence */
@@ -477,7 +725,17 @@
 
   /* Navigation & View Switching */
   function setView(viewName) {
+    if (isReviewer() && !["inbox","all","analytics"].includes(viewName)) return;
+    toggleMenu(false);
+    $("appShell").classList.remove("reading");
     state.view = viewName;
+    const secondary = !["inbox","all"].includes(viewName);
+    $("appShell").classList.toggle("secondary-view", secondary);
+    $("pageCrumb").hidden = !secondary;
+    $("pageName").textContent = {settings:"Settings",dlq:"Needs attention",kb:"Knowledge base",widget:"Connections",analytics:"Analytics"}[viewName] || "";
+    document.querySelector(".global-search").hidden = !["inbox", "all"].includes(viewName);
+    $("refreshAllBtn").hidden = !["inbox","all","analytics","dlq"].includes(viewName);
+    if (viewName === "widget") openSource("");
     document.querySelectorAll(".nav-btn").forEach(function (btn) {
       btn.classList.toggle("active", btn.getAttribute("data-view") === viewName);
     });
@@ -505,6 +763,7 @@
     } else if (viewName === "analytics") {
       loadMetrics();
     } else if (viewName === "settings") {
+      controls.loadTeam();
       loadRuntimeSettings();
     }
   }
@@ -524,11 +783,11 @@
   function connectorVisual(status) {
     var st = String(status || "unconfigured").toLowerCase();
     if (st === "connected") return { dot: "dot-green", label: "Connected", pillCls: "status-connected" };
-    if (st === "configured") return { dot: "dot-blue", label: "Configured", pillCls: "status-configured" };
-    if (st === "dry_run") return { dot: "dot-amber", label: "Dry Run", pillCls: "status-dry_run" };
+    if (st === "configured") return { dot: "dot-blue", label: "Saved", pillCls: "status-configured" };
+    if (st === "dry_run") return { dot: "dot-amber", label: "Simulation", pillCls: "status-dry_run" };
     if (st === "error") return { dot: "dot-red", label: "Error", pillCls: "status-error" };
-    if (st === "disabled") return { dot: "dot-gray", label: "Disabled", pillCls: "status-disabled" };
-    return { dot: "dot-gray", label: "Unconfigured", pillCls: "status-unconfigured" };
+    if (st === "disabled") return { dot: "dot-gray", label: "Off", pillCls: "status-disabled" };
+    return { dot: "dot-gray", label: "Set up", pillCls: "status-unconfigured" };
   }
 
   function formatSyncTimestamp(isoTs) {
@@ -538,7 +797,16 @@
 
   function renderConnectors(data) {
     if (!data) return;
+    if (data.workspace_id && data.workspace_id !== state.workspaceId) return;
     state.connectorsData = data;
+    $("senderCard").hidden = state.workspaceId === "default";
+    $("senderEnabled").checked = Boolean(data.resend_enabled);
+    $("senderEnabled").disabled = Boolean(data.actions_dry_run);
+    $("senderEmail").value = data.resend_sender || "";
+    $("disconnectSender").disabled = !data.resend_sender;
+    $("senderStatus").textContent = data.actions_dry_run
+      ? "Live sending is turned off for this installation. You can save a sender, but no emails will go out."
+      : "Use a verified sender. Saving does not test delivery. Check the provider receipt after approval.";
     state.sandboxReadonly = Boolean(data.sandbox_readonly);
     var map = {};
     (data.items || []).forEach(function (it) {
@@ -606,10 +874,17 @@
     $("gmUnreadOnlyInput").checked = gmCfg.unread_only !== undefined ? Boolean(gmCfg.unread_only) : true;
     $("gmPasswordHint").textContent = gm.has_app_password
       ? "Saved (" + (gm.app_password_masked || "configured") + ") — leaving blank keeps saved App Password"
-      : "Not configured — leaving blank keeps saved App Password";
+      : "No password saved";
 
+    applyWorkspaceAccess();
+    $("syncGmailBtn").hidden = state.sandboxReadonly || isReviewer() || !gm.enabled || !gm.configured;
     var lockMutations = state.workspaceId === "default" && state.sandboxReadonly;
     $("connectorsSandboxNote").hidden = !lockMutations;
+    if ($("sandboxIntakeNotice")) $("sandboxIntakeNotice").hidden = !lockMutations;
+    if ($("simSandboxNotice")) $("simSandboxNotice").hidden = !lockMutations;
+    if ($("widgetPreviewFrame")) {
+      $("widgetPreviewFrame").classList.toggle("is-readonly-locked", lockMutations);
+    }
     [
       "ghEnabledInput",
       "ghSecretInput",
@@ -632,18 +907,33 @@
       "gmTestBtn",
       "gmSyncBtn",
       "gmResetBtn",
+      "formsSendTestBtn",
+      "simSubmitBtn",
+      "detailSendTestBtn",
     ].forEach(function (elId) {
-      $(elId).disabled = lockMutations;
+      if ($(elId)) $(elId).disabled = lockMutations;
     });
+    if ($("duplicateLastBtn")) {
+      $("duplicateLastBtn").disabled = lockMutations || !state.lastSubmittedReq;
+    }
+    $("connTextForms").textContent = lockMutations ? "Preview" : "Ready to use";
+    $("connDotForms").className = "dot " + (lockMutations ? "dot-gray" : "dot-blue");
+    $("gmTestBtn").disabled = lockMutations || !gm.configured;
+    $("gmSyncBtn").disabled = lockMutations || !gm.enabled || !gm.configured;
+    $("ghTestBtn").disabled = lockMutations || !gh.enabled || !gh.has_webhook_secret;
+    $("gmResetBtn").hidden = !gm.configured;
+    $("ghResetBtn").hidden = !gh.configured;
+    if (lockMutations) refreshWidgetSnippet();
 
     if ($("connDotEmail") && $("connTextEmail")) {
       var isLiveEmail = !data.actions_dry_run && Boolean(data.outbound_email_live);
       $("connDotEmail").className = "dot " + (isLiveEmail ? "dot-green" : "dot-amber");
-      $("connTextEmail").textContent = isLiveEmail ? "Live SMTP/Resend" : "Dry Run (Safe Mode)";
+      $("connTextEmail").textContent = isLiveEmail ? "Live" : "Simulation";
     }
   }
 
   function loadConnectors() {
+    if (isReviewer()) return Promise.resolve();
     return apiJson("/connectors")
       .then(function (data) {
         renderConnectors(data);
@@ -713,13 +1003,13 @@
     var banner = $("ghTestResultBanner");
     banner.hidden = false;
     banner.className = "alert-banner warn mt-12 mb-0";
-    banner.textContent = "Signing & dispatching test GitHub issue...";
+    banner.textContent = "Checking a sample issue…";
 
     apiJson("/connectors/github/test", { method: "POST" })
       .then(function (res) {
         state.selectedEventId = res.event_id;
         banner.className = "alert-banner ok mt-12 mb-0";
-        banner.textContent = "Signed test issue verified & triaged (" + res.repo + " -> " + res.status + ").";
+        banner.textContent = "Sample added to your inbox. Check GitHub separately for live deliveries.";
         showToast("Signed test issue verified & triaged (" + res.repo + ")", "ok");
         return Promise.all([loadConnectors(), loadMetrics(), loadEvents()]);
       })
@@ -851,15 +1141,17 @@
   }
 
   function loadHealthStatus() {
+    if (state.sandboxReadonly) return Promise.resolve();
     return apiJson("/health")
       .then(function (h) {
-        if (h.provider) {
-          $("sidebarActiveModel").textContent = h.provider;
+        if (h.provider && state.workspaceId === "default") {
+          $("sidebarActiveModel").textContent = providerName(h.provider);
         }
+        if (state.workspaceId !== "default") return;
         var c = h.connectors || {};
         var isLiveEmail = !h.actions_dry_run && Boolean(c.email) && (!state.workspaceId || state.workspaceId === "default");
         $("connDotEmail").className = "dot " + (isLiveEmail ? "dot-green" : "dot-amber");
-        $("connTextEmail").textContent = isLiveEmail ? "Live SMTP/Resend" : "Dry Run (Safe Mode)";
+        $("connTextEmail").textContent = isLiveEmail ? "Live" : "Simulation";
       })
       .catch(function () {
         // non-blocking
@@ -867,12 +1159,11 @@
   }
 
   function syncPendingPolling(hasPending) {
-    if (hasPending) {
+    if (hasPending && !state.streamOnline && !document.hidden && !state.accessExpired) {
       if (!state.pendingPollTimer) {
         state.pendingPollTimer = setTimeout(function () {
           state.pendingPollTimer = null;
-          loadMetrics();
-          loadEvents();
+          if (!state.streamOnline) handleSseFrame();
         }, 1500);
       }
     } else if (state.pendingPollTimer) {
@@ -882,8 +1173,11 @@
   }
 
   function loadMetrics() {
-    return apiJson("/metrics")
+    var generation = ++state.metricsGeneration;
+    var full = state.view === "analytics";
+    return apiJson(full ? "/metrics" : "/inbox/counts")
       .then(function (m) {
+        if (generation !== state.metricsGeneration) return;
         state.metrics = m;
         var st = m.by_status || {};
         var queuedOrProc =
@@ -895,17 +1189,17 @@
         $("navAllCount").textContent = totalEvents;
         $("navDlqCount").textContent = m.dlq_count || 0;
         $("navKbCount").textContent = m.kb_chunk_count || 0;
-        $("kbChunksBadge").textContent = (m.kb_chunk_count || 0) + " chunks";
+        $("kbChunksBadge").textContent = (m.kb_chunk_count || 0) + " searchable sections";
 
-        $("pillNeedsApproval").textContent = st.needs_approval || 0;
+        $("pillNeedsApproval").textContent = m.approval_queue_count || 0;
         $("pillQueued").textContent = queuedOrProc;
         $("pillApproved").textContent = st.approved || 0;
         $("pillSpam").textContent = st.processed || 0;
         $("pillFailed").textContent = st.failed || 0;
         $("pillAll").textContent = totalEvents;
 
-        $("sidebarActiveModel").textContent = m.active_triage_provider || "fallback";
-        renderAnalytics(m);
+        $("sidebarActiveModel").textContent = providerName(m.active_triage_provider);
+        if (full) renderAnalytics(m);
         syncPendingPolling(queuedOrProc > 0);
         return m;
       })
@@ -915,54 +1209,48 @@
   }
 
   function loadEvents() {
-    var params = new URLSearchParams({ limit: "100" });
+    var generation = ++state.listGeneration;
+    var params = new URLSearchParams({ limit: "50" });
     if (state.statusFilter) {
       params.set("status", state.statusFilter);
-      if (state.statusFilter === "queued") {
-        params.set("include_processing", "true");
-      }
     }
     if (state.intentFilter) params.set("intent", state.intentFilter);
     if (state.searchQuery.trim()) params.set("search", state.searchQuery.trim());
 
-    return apiJson("/events?" + params.toString())
+    var filter = state.workspaceId + ":" + params.toString();
+    if (filter !== state.pageFilter) {
+      state.cursors = [];
+      state.pageFilter = filter;
+    }
+    if (state.cursors.length) params.set("before", state.cursors.at(-1));
+    return apiJson("/inbox?" + params.toString())
       .then(function (data) {
+        if (generation !== state.listGeneration) return;
         state.events = data.items || [];
         renderMessageList();
 
-        if (!state.intentFilter && !state.searchQuery.trim()) {
-          var visibleTotal = Math.max(Number(data.total || 0), state.events.length);
-          if (!state.statusFilter) {
-            $("navAllCount").textContent = visibleTotal;
-            $("pillAll").textContent = visibleTotal;
-          } else {
-            var curAll = Number($("navAllCount").textContent || 0);
-            if (visibleTotal > curAll) {
-              $("navAllCount").textContent = visibleTotal;
-              $("pillAll").textContent = visibleTotal;
-            }
-            if (state.statusFilter === "needs_approval") {
-              $("navInboxCount").textContent = visibleTotal;
-              $("pillNeedsApproval").textContent = visibleTotal;
-            } else if (state.statusFilter === "queued") {
-              $("pillQueued").textContent = visibleTotal;
-            }
-          }
-        }
-
+        state.nextCursor = data.next_cursor;
+        $("nextPage").hidden = !state.nextCursor;
+        $("prevPage").hidden = !state.cursors.length;
         var hasPendingRow = state.events.some(function (ev) {
           return ev.status === "queued" || ev.status === "processing";
         });
         if (hasPendingRow) syncPendingPolling(true);
 
-        var editingDraft = document.activeElement && document.activeElement.id === "composerTextarea";
+        var editingDraft = document.activeElement && document.activeElement.closest("#composerTextarea, #queueForm, .action-preview, .reconcile");
         if (state.selectedEventId) {
           var stillVisible = state.events.some(function (ev) { return ev.event_id === state.selectedEventId; });
           if (stillVisible) {
-            if (!editingDraft) loadEventDetail(state.selectedEventId);
+            var row = state.events.find(item => item.event_id === state.selectedEventId);
+            var selected = state.selectedDetail && state.selectedDetail.event;
+            if (!editingDraft && (!selected || selected.event_id !== row.event_id || selected.updated_at !== row.updated_at || row.status === "approved")) {
+              return loadEventDetail(state.selectedEventId);
+            }
           } else if (state.events.length > 0) {
+            $("appShell").classList.remove("reading");
             selectEvent(state.events[0].event_id);
           } else {
+            $("appShell").classList.remove("reading");
             state.selectedEventId = null;
             state.selectedDetail = null;
             showEmptyDetail();
@@ -989,12 +1277,15 @@
       pane.innerHTML =
         '<div class="empty-state">' +
           '<div class="empty-icon-box"><svg class="icon" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div>' +
-          "<h3>Inbox Zero</h3>" +
-          "<p>No messages match your current filters. Send a test inquiry or switch to All Events.</p>" +
-          '<button type="button" class="btn-cta" id="listSendTestBtn">Send Test Inquiry</button>' +
+          "<h3>No messages here</h3>" +
+          "<p>Try another filter or check All messages.</p>" +
+          (state.sandboxReadonly || isReviewer() ? "" : '<button type="button" class="btn-cta" id="listSendTestBtn">Add a sample inquiry</button>') +
         "</div>";
       var emptyBtn = $("listSendTestBtn");
-      if (emptyBtn) emptyBtn.addEventListener("click", sendTestInquiry);
+      if (emptyBtn) {
+        emptyBtn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
+        emptyBtn.addEventListener("click", sendTestInquiry);
+      }
       return;
     }
 
@@ -1003,25 +1294,21 @@
       var sender = ev.sender_name || ev.sender_email || "Anonymous";
       var subject = ev.subject || "(no subject)";
       var snippet = (ev.body || "").replace(/\s+/g, " ").trim().slice(0, 90);
-      var ctx = ev.context_used || {};
-      var sh = ctx.sender_history || {};
-      var priorCount = sh.prior_event_count || 0;
-      var repeatHtml = priorCount > 0
-        ? '<span class="repeat-count" title="Prior messages from sender">' +
-            '<svg class="icon" style="width:12px;height:12px;" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>' +
-            priorCount +
-          "</span>"
-        : "";
+      var repeatHtml = ev.owner ? '<span class="repeat-count">' + escapeHtml(ev.owner) + '</span>' : "";
+      if (ev.due_at && new Date(ev.due_at) < new Date() && ev.review_state !== "resolved")
+        repeatHtml += '<span class="badge badge-edited">Due</span>';
+      if (ev.review_state && ev.review_state !== "open" && !(ev.review_state === "snoozed" && new Date(ev.due_at) <= new Date()))
+        repeatHtml += '<span class="badge badge-neutral">' + escapeHtml(ev.review_state) + '</span>';
       var isPendingTriage = ev.status === "queued" || ev.status === "processing";
       var statusBadge = isPendingTriage
-        ? '<span class="drafting-pill"><span class="drafting-dot"></span>AI is triaging &amp; drafting reply...</span>'
+        ? '<span class="drafting-pill"><span class="drafting-dot"></span>Preparing a draft…</span>'
         : ev.status !== "needs_approval"
-          ? '<span class="badge badge-neutral">' + escapeHtml(ev.status) + "</span>"
+          ? '<span class="badge badge-neutral">' + escapeHtml(STATUS_NAMES[ev.status] || ev.status) + "</span>"
           : "";
 
       return (
-        '<div class="message-row ' + selected + '" role="option" data-event-id="' + escapeHtml(ev.event_id) + '">' +
-          '<div class="avatar">' + escapeHtml(initials(ev.sender_name, ev.sender_email)) + "</div>" +
+        '<div class="message-row ' + selected + '" role="option" tabindex="0" aria-selected="' + Boolean(selected) + '" data-event-id="' + escapeHtml(ev.event_id) + '">' +
+          '<div class="avatar" data-tone="' + (sender.charCodeAt(0) % 4) + '">' + escapeHtml(initials(ev.sender_name, ev.sender_email)) + "</div>" +
           '<div class="row-main">' +
             '<div class="row-line-1">' +
               '<span class="row-sender-name">' + escapeHtml(sender) + "</span>" +
@@ -1040,7 +1327,11 @@
   }
 
   function selectEvent(eventId) {
+    $("detailPane").scrollTop = 0;
+    if (state.selectedEventId === eventId && state.selectedDetail?.event.event_id === eventId) return;
     state.selectedEventId = eventId;
+    state.selectedDetail = null;
+    showEmptyDetail();
     renderMessageList();
     var activeEl = document.querySelector('.message-row[data-event-id="' + CSS.escape(eventId) + '"]');
     if (activeEl && activeEl.scrollIntoView) {
@@ -1050,21 +1341,48 @@
   }
 
   function loadEventDetail(eventId) {
+    var generation = ++state.detailGeneration;
+    var workspace = state.workspaceId;
+    function current() {
+      return generation === state.detailGeneration && workspace === state.workspaceId &&
+        eventId === state.selectedEventId;
+    }
     return apiJson("/events/" + encodeURIComponent(eventId))
       .then(function (detail) {
-        state.selectedDetail = detail;
         var ev = detail.event;
-        var decision = ev.decision;
-        state.originalAiReply = decision ? (decision.draft_reply || "") : "";
-        state.draftReplyText = ev.final_reply !== null && ev.final_reply !== undefined ? ev.final_reply : state.originalAiReply;
-        state.internalNoteText = ev.review_notes || "";
-        state.composerTab = "reply";
+        if (!current() || ev.workspace_id !== workspace || ev.event_id !== eventId) return;
+        var saved = state.edits.get(eventId);
+        var same = state.selectedDetail && state.selectedDetail.event.event_id === eventId;
+        state.selectedDetail = detail;
+        state.originalAiReply = ev.decision ? (ev.decision.draft_reply || "") : "";
+        if (saved && saved.version !== ev.review_version && (saved.original !== state.originalAiReply || ev.status !== "needs_approval")) {
+          state.edits.delete(eventId);
+          saved = null;
+          showToast("This inquiry changed. Review the latest version before proceeding.", "warn");
+        }
+        state.draftReplyText = saved ? saved.reply : (ev.final_reply ?? state.originalAiReply);
+        state.internalNoteText = saved ? saved.note : (ev.review_notes || "");
+        if (!same) state.composerTab = "reply";
         renderDetailPane(detail);
       })
       .catch(function () {
+        if (!current()) return;
         state.selectedDetail = null;
         showEmptyDetail();
       });
+  }
+
+  function currentReview() {
+    var ev = state.selectedDetail && state.selectedDetail.event;
+    if (!ev || !ev.review_version || state.reviewing || ev.event_id !== state.selectedEventId ||
+        ev.workspace_id !== state.workspaceId || !["inbox", "all"].includes(state.view) ||
+        (window.matchMedia("(max-width: 820px)").matches && !$("appShell").classList.contains("reading")) ||
+        (state.workspaceId === "default" && state.sandboxReadonly)) return null;
+    return ev;
+  }
+
+  function nextStep(text) {
+    return (text || "").replace(/^(?:\[[^\]]*\]\s*)+/, "").trim();
   }
 
   function renderDetailPane(detail) {
@@ -1083,14 +1401,15 @@
     box.hidden = false;
 
     var isPendingTriage = ev.status === "queued" || ev.status === "processing";
-    var isNeedsApproval = ev.status === "needs_approval";
+    var readonly = state.workspaceId === "default" && state.sandboxReadonly;
+    var isNeedsApproval = !readonly && ev.status === "needs_approval";
     var isFailed = ev.status === "failed";
     var isDlq = ev.status === "dead_letter";
-    var canReject = isNeedsApproval || isFailed || isDlq;
+    var canReject = !readonly && (isNeedsApproval || isFailed || isDlq);
 
     var alertHtml = "";
     if (ev.dlq_reason) {
-      alertHtml += '<div class="alert-banner warn"><strong>Dead-Letter Reason:</strong> ' + escapeHtml(ev.dlq_reason) + "</div>";
+      alertHtml += '<div class="alert-banner warn"><strong>Processing stopped.</strong> ' + escapeHtml(ev.dlq_reason) + "</div>";
     }
     if (ev.error_msg) {
       alertHtml += '<div class="alert-banner"><strong>Error:</strong> ' + escapeHtml(ev.error_msg) + "</div>";
@@ -1100,7 +1419,7 @@
       ? kbChunks.map(function (c) {
           return (
             '<div class="sub-card">' +
-              '<div class="sub-card-head"><span class="mono">' + escapeHtml(c.citation) + '</span><span class="mono tabular">' + escapeHtml(c.score) + "</span></div>" +
+              '<div class="sub-card-head"><span class="mono">' + escapeHtml(docTitle(c.citation)) + '</span><span class="mono tabular">' + "Match " + escapeHtml(c.score) + "</span></div>" +
               "<div>" + escapeHtml((c.content || "").slice(0, 220)) + "</div>" +
             "</div>"
           );
@@ -1109,7 +1428,7 @@
 
     var senderHistCount = sh.prior_event_count || 0;
     var senderHistHtml = senderHistCount > 0
-      ? '<div class="sub-card"><div class="sub-card-head"><span>Previous Intents</span><span class="mono">' + escapeHtml((sh.previous_intents || []).join(", ") || "none") + "</span></div><div>Corporate domain: " + escapeHtml(sh.corporate_domain || "public") + "</div></div>" +
+      ? '<div class="sub-card"><div class="sub-card-head"><span>Earlier topics</span><span class="mono">' + escapeHtml((sh.previous_intents || []).map(key => INTENT_META[key]?.label || "Other").join(", ") || "none") + "</span></div><div>Corporate domain: " + escapeHtml(sh.corporate_domain || "public") + "</div></div>" +
         priorList.map(function (s) {
           var txt = typeof s === "string" ? s : (s.summary || "");
           return '<div class="sub-card">' + escapeHtml(txt) + "</div>";
@@ -1120,7 +1439,7 @@
       ? fbExamples.map(function (f) {
           return (
             '<div class="sub-card">' +
-              '<div class="sub-card-head"><span class="mono">#' + f.id + " · " + escapeHtml(f.feedback_type) + '</span><span>by ' + escapeHtml(f.reviewer) + "</span></div>" +
+              '<div class="sub-card-head"><span class="mono">#' + f.id + " · " + escapeHtml(f.feedback_type === "edited_approval" ? "Edited reply" : "Rejected draft") + '</span><span>by ' + escapeHtml(f.reviewer || "reviewer") + "</span></div>" +
               "<div>" + escapeHtml((f.human_final_reply || f.review_notes || f.inquiry_excerpt).slice(0, 220)) + "</div>" +
             "</div>"
           );
@@ -1130,8 +1449,8 @@
     var execRows = actionExecs.map(function (ex) {
       return (
         '<div class="sub-card">' +
-          '<div class="sub-card-head"><span class="mono">' + escapeHtml(ex.action_type) + '</span><span class="badge badge-neutral">' + escapeHtml(ex.status) + "</span></div>" +
-          '<div class="mono" style="font-size:11px;color:var(--ink-secondary);">' + escapeHtml(ex.execution_key) + (ex.external_ref ? " · " + escapeHtml(ex.external_ref) : "") + "</div>" +
+          '<div class="sub-card-head"><span class="mono">' + escapeHtml(ex.action_type.replaceAll("_"," ")) + '</span><span class="badge badge-neutral">' + escapeHtml(STATUS_NAMES[ex.status] || ex.status) + "</span></div>" +
+          '<div class="mono audit-meta">' + escapeHtml(ex.execution_key) + (ex.external_ref ? " · " + escapeHtml(ex.external_ref) : "") + "</div>" +
         "</div>"
       );
     }).join("");
@@ -1140,7 +1459,7 @@
       return (
         '<div class="sub-card">' +
           '<div class="sub-card-head"><span class="mono">' + escapeHtml(a.action) + '</span><span class="mono tabular">' + escapeHtml(new Date(a.created_at).toLocaleString()) + "</span></div>" +
-          '<div class="mono" style="font-size:11px;color:var(--ink-secondary);">actor=' + escapeHtml(a.actor) + " · " + escapeHtml(JSON.stringify(a.details)) + "</div>" +
+          '<div class="mono audit-meta">actor=' + escapeHtml(a.actor) + " · " + escapeHtml(JSON.stringify(a.details)) + "</div>" +
         "</div>"
       );
     }).join("");
@@ -1150,18 +1469,18 @@
     var activeTextVal = state.composerTab === "reply" ? state.draftReplyText : state.internalNoteText;
     var composerReadonly = state.composerTab === "reply" ? !isNeedsApproval : !canReject;
     var draftingBannerHtml = isPendingTriage
-      ? '<div class="composer-drafting-banner" role="status"><span class="drafting-dot"></span><span>AI is triaging &amp; drafting reply...</span></div>'
+      ? '<div class="composer-drafting-banner" role="status"><span class="drafting-dot"></span><span>Preparing a draft…</span></div>'
       : "";
     var replyPlaceholder = isPendingTriage
-      ? "AI is triaging & drafting reply..."
-      : "Draft customer reply...";
+      ? "Preparing a draft…"
+      : "Write a reply…";
 
     box.innerHTML =
       alertHtml +
       // Header
       '<div class="detail-header">' +
         '<div class="detail-sender-block">' +
-          '<div class="avatar avatar-lg">' + escapeHtml(initials(ev.sender_name, ev.sender_email)) + "</div>" +
+          '<div class="avatar avatar-lg" data-tone="' + (senderName.charCodeAt(0) % 4) + '">' + escapeHtml(initials(ev.sender_name, ev.sender_email)) + "</div>" +
           "<div>" +
             '<h1 class="detail-subject">' + escapeHtml(ev.subject || "(no subject)") + "</h1>" +
             '<div class="detail-meta-row">' +
@@ -1174,88 +1493,80 @@
           "</div>" +
         "</div>" +
         '<div class="composer-actions">' +
-          priorityBadgeHtml(ev.priority) +
+          intentBadgeHtml(ev.intent) + priorityBadgeHtml(ev.priority) +
         "</div>" +
       "</div>" +
 
       // Body
       '<div class="detail-body">' + escapeHtml(ev.body) + "</div>" +
 
-      // AI Context Strip
-      '<div class="context-strip tabular">' +
-        '<span class="strip-item">Intent: ' + (intentBadgeHtml(ev.intent) || "<strong>—</strong>") + "</span>" +
-        '<span class="strip-sep"></span>' +
-        '<span class="strip-item">Priority: <strong>' + escapeHtml(ev.priority || "—") + "</strong></span>" +
-        '<span class="strip-sep"></span>' +
-        '<span class="strip-item">Confidence: <strong>' + (ev.confidence !== null && ev.confidence !== undefined ? Math.round(ev.confidence * 100) + "%" : "—") + "</strong></span>" +
-        '<span class="strip-sep"></span>' +
-        '<span class="strip-item">Latency: <strong>' + (ev.latency_ms !== null && ev.latency_ms !== undefined ? ev.latency_ms + " ms" : "—") + "</strong></span>" +
-        '<span class="strip-sep"></span>' +
-        '<span class="strip-item">Cost: <strong>' + formatUsd(ev.estimated_cost_usd) + "</strong></span>" +
-      "</div>" +
-
-      (decision ? '<div class="sub-card" style="margin-bottom:14px;"><strong>Next Action:</strong> ' + escapeHtml(decision.next_action) + (decision.extracted_budget ? ' · Budget: <span class="mono">' + escapeHtml(decision.extracted_budget) + "</span>" : "") + (decision.extracted_timeline ? ' · Timeline: <span class="mono">' + escapeHtml(decision.extracted_timeline) + "</span>" : "") + "</div>" : "") +
-
-      // 3 Collapsible Accordions
-      '<div class="accordions">' +
-        '<details class="accordion">' +
-          "<summary><span>CITED KB DOCS (" + kbChunks.length + ')</span><span class="mono">FTS5 RAG</span></summary>' +
-          '<div class="accordion-body">' + kbListHtml + "</div>" +
-        "</details>" +
-        '<details class="accordion">' +
-          "<summary><span>SENDER HISTORY (" + senderHistCount + ')</span><span class="mono">' + escapeHtml(sh.corporate_domain || "memory") + "</span></summary>" +
-          '<div class="accordion-body">' + senderHistHtml + "</div>" +
-        "</details>" +
-        '<details class="accordion">' +
-          "<summary><span>LEARNED EDITS (" + fbExamples.length + ')</span><span class="mono">Closed-Loop</span></summary>' +
-          '<div class="accordion-body">' + fbHtml + "</div>" +
-        "</details>" +
-      "</div>" +
+      controls.queue(detail, readonly) +
+      (readonly || isReviewer() ? "" : controls.receipts(detail)) +
+      (actionExecs.length ? '<section aria-label="Delivery results"><h3>Delivery results</h3>' + execRows + '</section>' : "") +
+      (decision ? '<div class="next-action"><span class="hint-symbol" aria-hidden="true">↳</span><div><strong>Suggested next step</strong><p>' +
+        escapeHtml(nextStep(decision.next_action)) + '</p></div></div>' : "") +
+      (decision ? '<details class="accordion evidence"><summary>How this draft was prepared</summary>' +
+        '<div class="accordion-body">' +
+          '<p>Suggested topic and priority help you decide what to review first. Confidence is an estimate, so check the reply before approving.</p>' +
+          '<div class="context-strip">' + intentBadgeHtml(ev.intent) +
+          '<span>Confidence ' + (ev.confidence == null ? "—" : Math.round(ev.confidence * 100) + "%") + '</span>' +
+          '<span>Processing time ' + escapeHtml(ev.latency_ms ?? "—") + ' ms</span>' +
+          '<span>Estimated cost ' + formatUsd(ev.estimated_cost_usd) + '</span></div>' +
+          (decision.extracted_budget ? '<p>Budget · ' + escapeHtml(decision.extracted_budget) + '</p>' : '') +
+          (decision.extracted_timeline ? '<p>Timeline · ' + escapeHtml(decision.extracted_timeline) + '</p>' : '') +
+          '<h3>Matching documents</h3>' + kbListHtml +
+          '<h3>Previous messages from this sender or company</h3>' + senderHistHtml +
+          '<h3>Related feedback from reviewers</h3>' + fbHtml +
+        "</div></details>" : "") +
 
       // Reply Composer Card
       '<div class="composer-card">' +
         '<div class="composer-tabs">' +
           '<div class="composer-tab-group">' +
-            '<button type="button" class="composer-tab ' + (state.composerTab === "reply" ? "active" : "") + '" id="tabReplyBtn">Reply</button>' +
-            '<button type="button" class="composer-tab ' + (state.composerTab === "note" ? "active" : "") + '" id="tabNoteBtn">Internal Note</button>' +
+            '<button type="button" class="composer-tab ' + (state.composerTab === "reply" ? "active" : "") + '" id="tabReplyBtn">' + (ev.status === "approved" ? "Approved reply" : "Suggested reply") + '</button>' +
+            '<button type="button" class="composer-tab ' + (state.composerTab === "note" ? "active" : "") + '" id="tabNoteBtn" title="Notes stay in this workspace and are saved with your review.">Private note</button>' +
           "</div>" +
           '<span class="badge badge-edited" id="editedBadge" ' + (isEdited ? "" : "hidden") + ">" +
-            '<svg class="icon" style="width:12px;height:12px;" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>' +
+            '<svg class="icon icon-xs" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>' +
             "Edited" +
           "</span>" +
         "</div>" +
         draftingBannerHtml +
         '<div class="composer-body">' +
-          '<textarea class="composer-textarea" id="composerTextarea" ' + (composerReadonly ? "readonly" : "") + ' placeholder="' + (state.composerTab === "reply" ? replyPlaceholder : "Add internal reviewer note...") + '">' + escapeHtml(activeTextVal) + "</textarea>" +
+          '<textarea class="composer-textarea" id="composerTextarea" aria-label="Reply or internal note" ' + (composerReadonly ? "readonly" : "") + ' placeholder="' + (state.composerTab === "reply" ? replyPlaceholder : "Add internal reviewer note...") + '">' + escapeHtml(activeTextVal) + "</textarea>" +
         "</div>" +
-        '<div class="composer-footer">' +
+        (isNeedsApproval ? controls.options(detail) : "") +
+        (readonly ? '<div class="sample-footer">Example draft · Nothing will be sent <button type="button" class="inline-link-btn" data-start-demo>Try your own message →</button></div>' : "") +
+        '<div class="composer-footer"' + (!canReject && !isNeedsApproval ? ' hidden' : '') + '>' +
           '<div class="md-toolbar">' +
             '<button type="button" class="md-btn" data-md="bold" title="Bold">B</button>' +
             '<button type="button" class="md-btn" data-md="italic" title="Italic">I</button>' +
             '<button type="button" class="md-btn" data-md="code" title="Code">Code</button>' +
           "</div>" +
           '<div class="composer-actions">' +
-            (isDlq ? '<button type="button" id="detailRequeueBtn">Retry DLQ Job</button>' : "") +
-            (isFailed ? '<button type="button" id="detailRetryBtn">Retry Event</button>' : "") +
+            (isDlq ? '<button type="button" id="detailRequeueBtn">Try again</button>' : "") +
+            (isFailed ? '<button type="button" id="detailRetryBtn">Try again</button>' : "") +
             (canReject ? '<button type="button" class="btn-outline-danger" id="detailRejectBtn">' +
-              '<svg class="icon" style="width:13px;height:13px;" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>' +
+              '<svg class="icon icon-sm" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>' +
               "Reject</button>" : "") +
-            (isNeedsApproval ? '<button type="button" class="btn-cta" id="detailApproveBtn"><kbd style="background:rgba(255,255,255,0.16);border-color:rgba(255,255,255,0.24);color:#fff;">' + escapeHtml(APPROVE_SHORTCUT_LABEL) + '</kbd> Approve &amp; Dispatch</button>' : "") +
+            (isNeedsApproval ? '<button type="button" class="btn-cta" id="detailApproveBtn"><kbd class="shortcut-key">' + escapeHtml(APPROVE_SHORTCUT_LABEL) + '</kbd> Approve actions</button>' : "") +
           "</div>" +
         "</div>" +
       "</div>" +
 
       // Bottom Collapsible Drawer: Audit Trail, Action Executions & Raw JSON
       '<details class="accordion">' +
-        "<summary><span>Audit Trail &amp; Raw JSON (" + auditLogs.length + " events · " + actionExecs.length + ' actions)</span><span class="mono">' + escapeHtml(ev.event_id.slice(0, 12)) + "</span></summary>" +
+        "<summary>Activity &amp; technical details</summary>" +
         '<div class="accordion-body">' +
-          '<div class="sub-card"><strong>Action Executions (' + actionExecs.length + ")</strong></div>" +
-          (execRows || '<div class="sub-card">No external actions executed yet.</div>') +
+          '<div class="sub-card"><strong>Actions (' + actionExecs.length + ")</strong></div>" +
+          (execRows || '<div class="sub-card">No actions yet.</div>') +
           '<pre class="json-pre">' + escapeHtml(decision ? JSON.stringify(decision, null, 2) : "null") + "</pre>" +
-          (auditRows || '<div class="sub-card">No audit trail entries.</div>') +
+          (auditRows || '<div class="sub-card">No activity yet.</div>') +
         "</div>" +
       "</details>";
 
+    controls.bind(detail);
+    box.querySelector("[data-start-demo]")?.addEventListener("click", openCreateWsModal);
     var textarea = $("composerTextarea");
     textarea.addEventListener("input", function () {
       if (state.composerTab === "reply") {
@@ -1264,6 +1575,9 @@
       } else {
         state.internalNoteText = textarea.value;
       }
+      state.edits.set(ev.event_id, {
+        version: ev.review_version, original: state.originalAiReply, reply: state.draftReplyText, note: state.internalNoteText
+      });
     });
 
     $("tabReplyBtn").addEventListener("click", function () { switchComposerTab("reply"); });
@@ -1291,12 +1605,12 @@
     $("tabNoteBtn").classList.toggle("active", tab === "note");
     if (tab === "reply") {
       textarea.value = state.draftReplyText;
-      textarea.readOnly = ev.status !== "needs_approval";
-      textarea.placeholder = "Draft customer reply...";
+      textarea.readOnly = state.sandboxReadonly || ev.status !== "needs_approval";
+      textarea.placeholder = "Write a reply…";
     } else {
       textarea.value = state.internalNoteText;
-      textarea.readOnly = ["needs_approval", "failed", "dead_letter"].indexOf(ev.status) === -1;
-      textarea.placeholder = "Add internal reviewer note (saved to audit & feedback)...";
+      textarea.readOnly = state.sandboxReadonly || ["needs_approval", "failed", "dead_letter"].indexOf(ev.status) === -1;
+      textarea.placeholder = "Notes stay in your workspace and are saved with your review.";
     }
     textarea.focus();
   }
@@ -1316,33 +1630,39 @@
   }
 
   function approveSelected() {
-    if (!state.selectedEventId || !state.selectedDetail || state.selectedDetail.event.status !== "needs_approval") {
-      return;
-    }
+    var ev = currentReview();
+    if (!ev || ev.status !== "needs_approval" || document.querySelector('.modal-backdrop:not([hidden])')) return;
     var payload = {
       draft_reply: state.draftReplyText,
-      reviewer: "ops-lead@siftpane.dev",
+      actions: controls.selectedActions(),
+      action_version: state.selectedDetail.action_version,
+      review_version: ev.review_version,
       notes: state.internalNoteText.trim() || null,
     };
-
-    apiJson("/events/" + encodeURIComponent(state.selectedEventId) + "/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    })
-      .then(function (data) {
-        if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
-        showToast("Approved and dispatched (" + data.event.notification_status + ")", "ok");
-        return Promise.all([loadMetrics(), loadEvents()]);
-      })
-      .catch(function (err) {
-        showToast(err.message, "err");
-      });
+    state.reviewing = true;
+    apiJson("/events/" + encodeURIComponent(ev.event_id) + "/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then(function (data) {
+      if (state.workspaceId !== ev.workspace_id) return;
+      state.edits.delete(ev.event_id);
+      var actions = data.action_executions || [];
+      var labels = {dry_run: "simulated, nothing sent", executed: "accepted by provider", pending: "pending",
+        in_progress: "sending", failed: "failed", uncertain: "check provider before retrying"};
+      var summary = actions.map(function (a) { return a.action_type + " · " + (labels[a.status] || a.status); });
+      var failed = actions.some(function (a) { return ["failed", "uncertain"].includes(a.status); });
+      showToast("Approved. " + (summary.join(" / ") || "No outbound action."), failed ? "warn" : "ok");
+      return Promise.all([loadMetrics(), loadEvents()]);
+    }).catch(function (err) {
+      showToast(err.message, "err");
+      if (err.status === 409 && ev.event_id === state.selectedEventId) loadEventDetail(ev.event_id);
+    }).finally(function () { state.reviewing = false; });
   }
 
   function openRejectModal() {
-    if (!state.selectedEventId) return;
-    $("rejectReasonInput").value = state.internalNoteText || "";
+    var ev = currentReview();
+    if (!ev) return;
+    state.rejection = ev.review_version;
+    $("rejectReasonInput").value = "";
     $("rejectModal").hidden = false;
     $("rejectReasonInput").focus();
   }
@@ -1353,12 +1673,17 @@
 
   function submitReject(evt) {
     evt.preventDefault();
-    if (!state.selectedEventId) return;
-    var reason = $("rejectReasonInput").value.trim() || "Rejected during HITL review";
-    apiJson("/events/" + encodeURIComponent(state.selectedEventId) + "/reject", {
+    var ev = currentReview();
+    if (!ev || state.rejection !== ev.review_version) {
+      closeRejectModal();
+      return showToast("Selection changed. Reopen the review.", "warn");
+    }
+    var reason = $("rejectReasonInput").value.trim() || "Rejected during review";
+    state.reviewing = true;
+    apiJson("/events/" + encodeURIComponent(ev.event_id) + "/reject", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reviewer: "ops-lead@siftpane.dev", reason: reason }),
+      body: JSON.stringify({ review_version: ev.review_version, reason: reason }),
     })
       .then(function () {
         closeRejectModal();
@@ -1366,15 +1691,16 @@
         return Promise.all([loadMetrics(), loadEvents()]);
       })
       .catch(function (err) {
-        if (err.isSandboxReadOnly) closeRejectModal();
+        if (err.isSandboxReadOnly || err.status === 409) closeRejectModal();
         showToast(err.message, "err");
-      });
+      }).finally(function () { state.reviewing = false; });
   }
 
   function sendTestInquiry(evt) {
     var btn = (evt && evt.currentTarget) || $("formsSendTestBtn");
     var origLabel = btn ? btn.textContent : "";
     if (btn) {
+      if (state.sandboxReadonly || isReviewer()) return;
       btn.disabled = true;
       btn.textContent = "Sending...";
     }
@@ -1382,12 +1708,12 @@
       source: "website_form",
       external_id: "demo_" + Date.now(),
       sender_name: "Elena Rostova",
-      sender_email: "elena@northstar.io",
-      subject: "FastAPI Lead Triage & CRM Sync Pipeline",
-      body: "Hi team, we want to build an automated lead triage portal with $25k budget and launch in 6 weeks.",
+      sender_email: "elena@example.invalid",
+      subject: "Website redesign for our new store",
+      body: "Hi, could you help us redesign our online store? Our budget is $25k and we launch in 6 weeks.",
       metadata: { submitted_from: "ui_test_cta" },
     };
-    var intakeUrl = "/w/" + encodeURIComponent(state.workspaceId || "default") + "/intake";
+    var intakeUrl = state.workspaceApiKey ? "/w/" + encodeURIComponent(state.workspaceId || "default") + "/intake" : "/webhooks/intake";
     apiJson(intakeUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1395,7 +1721,7 @@
     })
       .then(function (res) {
         if (res.event_id) state.selectedEventId = res.event_id;
-        showToast("Test inquiry sent! Triaging in Inbox...", "ok");
+        showToast("Sample added. Find it under All messages.", "ok");
         return Promise.all([loadMetrics(), loadEvents()]);
       })
       .catch(function (err) {
@@ -1404,7 +1730,7 @@
       .finally(function () {
         if (btn) {
           btn.textContent = origLabel || "Send Test Form Inquiry";
-          btn.disabled = false;
+          btn.disabled = state.workspaceId === "default" && state.sandboxReadonly;
         }
       });
   }
@@ -1415,8 +1741,9 @@
       .then(function (data) {
         var items = data.items || [];
         var tbody = $("dlqTableBody");
+        $("dlqRequeueAllBtn").disabled = !items.length;
         if (!items.length) {
-          tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--ink-secondary);padding:28px;">No dead-letter events. Queue is healthy.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="table-empty">Nothing needs attention. Messages that stop processing will appear here.</td></tr>';
           return;
         }
         tbody.innerHTML = items.map(function (ev) {
@@ -1425,10 +1752,10 @@
           return (
             "<tr>" +
               "<td><strong>" + escapeHtml(sender) + "</strong></td>" +
-              "<td><div>" + escapeHtml(ev.subject || "(no subject)") + '</div><div class="mono" style="font-size:11px;color:var(--ink-secondary);">' + escapeHtml(sourceLabel(ev.source)) + "</div></td>" +
-              '<td style="color:var(--crimson);">' + escapeHtml(reason.slice(0, 140)) + "</td>" +
+              "<td><div>" + escapeHtml(ev.subject || "(no subject)") + '</div><div class="mono audit-meta">' + escapeHtml(sourceLabel(ev.source)) + "</div></td>" +
+              '<td class="error-text">' + escapeHtml(reason.slice(0, 140)) + "</td>" +
               '<td class="mono tabular">' + ev.attempt_count + " / " + ev.max_attempts + "</td>" +
-              '<td class="tabular" style="color:var(--ink-secondary);">' + escapeHtml(relativeTime(ev.updated_at)) + "</td>" +
+              '<td class="tabular secondary-text">' + escapeHtml(relativeTime(ev.updated_at)) + "</td>" +
               '<td><button type="button" class="btn-sm js-dlq-retry" data-id="' + escapeHtml(ev.event_id) + '">Retry</button></td>' +
             "</tr>"
           );
@@ -1442,7 +1769,7 @@
   function requeueDlqEvent(eventId) {
     apiJson("/dlq/" + encodeURIComponent(eventId) + "/requeue", { method: "POST" })
       .then(function () {
-        showToast("Requeued " + eventId.slice(0, 10), "ok");
+        showToast("Message queued for another attempt.", "ok");
         return Promise.all([loadMetrics(), loadEvents(), loadDlqTable()]);
       })
       .catch(function (err) {
@@ -1475,19 +1802,19 @@
     if (resultBannerEl) {
       resultBannerEl.hidden = false;
       resultBannerEl.className = "alert-banner warn mt-12 mb-0";
-      resultBannerEl.textContent = "Syncing Gmail inbox read-only...";
+      resultBannerEl.textContent = "Looking for messages in Gmail…";
     }
 
     return apiJson("/connectors/gmail/sync", { method: "POST" })
       .then(function (data) {
         var msg =
-          "Gmail synced: " +
+          "Gmail · " +
           data.fetched +
-          " fetched · " +
+          " found · " +
           data.queued_or_triaged +
-          " queued/triaged · " +
+          " imported · " +
           data.duplicate_skipped +
-          " skipped";
+          " skipped · " + (data.failed || 0) + " failed";
         showToast(msg, data.failed > 0 ? "warn" : "ok");
         if (resultBannerEl) {
           resultBannerEl.className = "alert-banner " + (data.failed > 0 ? "warn" : "ok") + " mt-12 mb-0";
@@ -1537,7 +1864,8 @@
           openKbDoc(state.kbDocs[0].filename);
         } else if (!state.kbDocs.length) {
           state.activeKbFilename = null;
-          $("kbActiveFilename").textContent = "No files";
+          $("kbActiveFilename").textContent = "No document selected";
+          $("kbEditorTextarea").disabled = true;
           $("kbEditorTextarea").value = "";
           $("kbSaveBtn").disabled = true;
           $("kbDeleteBtn").disabled = true;
@@ -1551,25 +1879,28 @@
   function renderKbList() {
     var list = $("kbFileList");
     if (!state.kbDocs.length) {
-      list.innerHTML = '<div style="font-size:12px;color:var(--ink-secondary);">No Markdown files yet.</div>';
+      list.innerHTML = '<div class="hint-text">No documents yet. Add your first policy or a common answer.</div>';
       return;
     }
     list.innerHTML = state.kbDocs.map(function (doc) {
       var active = doc.filename === state.activeKbFilename ? "active" : "";
       return (
         '<button type="button" class="kb-item-btn ' + active + '" data-kb-file="' + escapeHtml(doc.filename) + '">' +
-          "<span>" + escapeHtml(doc.filename) + "</span>" +
-          '<span class="mono tabular" style="font-size:11px;opacity:0.75;">' + Math.max(1, Math.ceil(doc.size_bytes / 1024)) + "KB</span>" +
+          "<span>" + escapeHtml(docTitle(doc.filename)) + "</span>" +
+          '<small class="size-label">' + escapeHtml((doc.preview || "").replaceAll("#","").trim()) + "</small>" +
         "</button>"
       );
     }).join("");
   }
 
   function openKbDoc(filename) {
-    apiJson("/knowledge-base/docs/" + encodeURIComponent(filename))
+    state.openingDoc = filename;
+    return apiJson("/knowledge-base/docs/" + encodeURIComponent(filename))
       .then(function (doc) {
+        if (state.openingDoc !== filename) return;
+        $("kbEditorTextarea").disabled = false;
         state.activeKbFilename = doc.filename;
-        $("kbActiveFilename").textContent = doc.filename;
+        $("kbActiveFilename").textContent = docTitle(doc.filename);
         $("kbEditorTextarea").value = doc.content;
         $("kbSaveBtn").disabled = false;
         $("kbDeleteBtn").disabled = false;
@@ -1589,7 +1920,7 @@
       body: JSON.stringify({ content: $("kbEditorTextarea").value }),
     })
       .then(function (res) {
-        showToast("Saved " + res.doc.filename + " (" + res.reindex.total_chunks + " KB chunks)", "ok");
+        showToast("Saved. Future drafts can use this document.", "ok");
         return Promise.all([loadKbDocs(), loadMetrics()]);
       })
       .catch(function (err) {
@@ -1603,10 +1934,11 @@
   function deleteCurrentKbDoc() {
     if (!state.activeKbFilename) return;
     var target = state.activeKbFilename;
+    if (!confirm("Delete “" + docTitle(target) + "” from this workspace?")) return;
     apiJson("/knowledge-base/docs/" + encodeURIComponent(target), { method: "DELETE" })
       .then(function (res) {
         state.activeKbFilename = null;
-        showToast("Deleted " + res.deleted + " (" + res.reindex.total_chunks + " chunks)", "warn");
+        showToast("Deleted “" + docTitle(target) + "”.", "warn");
         return Promise.all([loadKbDocs(), loadMetrics()]);
       })
       .catch(function (err) {
@@ -1616,18 +1948,21 @@
 
   function submitNewKbDoc(evt) {
     evt.preventDefault();
+    const title = $("kbNewFilename").value.trim().replace(/\.md$/i, "").replace(/\s+/g, "_");
+    if (!/^[a-zA-Z0-9_-]+$/.test(title)) return showToast("Use letters, numbers, spaces, hyphens or underscores for the title.", "warn");
     apiJson("/knowledge-base/docs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        filename: $("kbNewFilename").value.trim(),
+        filename: title + ".md",
         content: $("kbNewContent").value,
       }),
     })
       .then(function (res) {
         $("kbNewModal").hidden = true;
-        state.activeKbFilename = res.doc.filename;
-        showToast("Created " + res.doc.filename + " and reindexed", "ok");
+        $("kbNewForm").reset();
+        openKbDoc(res.doc.filename);
+        showToast("Document added. Future drafts can use it.", "ok");
         return Promise.all([loadKbDocs(), loadMetrics()]);
       })
       .catch(function (err) {
@@ -1636,120 +1971,249 @@
       });
   }
 
-  /* Analytics & Evals View (Pure SVG Chart, Strict CSP Compliant) */
-  function renderBarSvg(items, barColor) {
-    var entries = Object.keys(items || {}).map(function (k) {
-      return { key: k, value: Number(items[k] || 0) };
-    });
-    var maxVal = Math.max(1, Math.max.apply(null, entries.map(function (e) { return e.value; }).concat([1])));
-    var width = 440;
-    var rowH = 30;
-    var height = Math.max(60, entries.length * rowH + 10);
-
-    var bars = entries.map(function (entry, idx) {
-      var y = idx * rowH + 6;
-      var barMaxW = 240;
-      var bw = Math.round((entry.value / maxVal) * barMaxW);
-      return (
-        '<text x="0" y="' + (y + 15) + '" fill="currentColor" font-size="12" font-family="ui-monospace, monospace">' + escapeHtml(entry.key) + "</text>" +
-        '<rect x="135" y="' + (y + 3) + '" width="' + barMaxW + '" height="16" rx="4" fill="#F1F5F9" />' +
-        '<rect x="135" y="' + (y + 3) + '" width="' + bw + '" height="16" rx="4" fill="' + barColor + '" />' +
-        '<text x="390" y="' + (y + 15) + '" fill="currentColor" font-size="12" font-weight="600" font-family="ui-monospace, monospace">' + entry.value + "</text>"
-      );
+  function renderBars(items, total, names) {
+    const entries = Object.entries(items || {}).filter(([, value]) => value > 0)
+      .sort((a,b) => b[1] - a[1]);
+    if (!entries.length) return '<p class="empty-chart">No messages to show yet.</p>';
+    return entries.map(([key, value]) => {
+      const title = names[key]?.label || names[key] || "Other";
+      return '<div class="bar-line"><span>' + escapeHtml(title) +
+        '</span><progress aria-label="' + escapeHtml(title) + '" value="' + Number(value) +
+        '" max="' + Math.max(total, 1) + '"></progress><strong>' + Number(value).toLocaleString() + '</strong></div>';
     }).join("");
-
-    return '<svg viewBox="0 0 ' + width + " " + height + '" width="100%" height="' + height + '" style="color:var(--ink);">' + bars + "</svg>";
   }
 
   function renderAnalytics(m) {
     if (!m) return;
-    var st = m.by_status || {};
-    var total = m.total_events || 0;
-    var approvedCount = st.approved || 0;
-    var spamCount = st.processed || 0;
-    var reviewedTotal = approvedCount + (st.rejected || 0);
-    var approvalRate = reviewedTotal > 0 ? Math.round((approvedCount / reviewedTotal) * 100) + "%" : "—";
-    var spamPct = total > 0 ? Math.round((spamCount / total) * 100) + "% of inbox" : "0% filtered";
-    var costPer1k = formatUsd((m.avg_cost_per_event_usd || 0) * 1000);
-
-    $("analyticsKpiGrid").innerHTML =
-      '<div class="kpi-card"><div class="kpi-label">Total Triaged</div><div class="kpi-val">' + total + '</div><div class="kpi-sub">' + m.duplicate_skip_count + " dupes skipped</div></div>" +
-      '<div class="kpi-card"><div class="kpi-label">Approval Rate</div><div class="kpi-val">' + approvalRate + '</div><div class="kpi-sub">' + approvedCount + " approved · " + (st.rejected || 0) + " rejected</div></div>" +
-      '<div class="kpi-card"><div class="kpi-label">Spam Filtered</div><div class="kpi-val">' + spamCount + '</div><div class="kpi-sub">' + spamPct + "</div></div>" +
-      '<div class="kpi-card"><div class="kpi-label">Avg Latency</div><div class="kpi-val">' + m.avg_latency_ms + ' ms</div><div class="kpi-sub">P95: ' + m.p95_latency_ms + " ms</div></div>" +
-      '<div class="kpi-card"><div class="kpi-label">Cost / 1k Events</div><div class="kpi-val">' + costPer1k + '</div><div class="kpi-sub">' + m.total_tokens + " total tokens</div></div>" +
-      '<div class="kpi-card"><div class="kpi-label">Eval Accuracy</div><div class="kpi-val" id="evalAccuracyVal">' + escapeHtml(state.evalAccuracyLabel) + '</div><div class="kpi-sub">Golden 30-case suite</div></div>';
-
-    var labeledIntent = {};
-    Object.keys(m.by_intent || {}).forEach(function (k) {
-      var info = INTENT_META[k];
-      labeledIntent[info ? info.label : k] = m.by_intent[k];
-    });
-    $("intentSvgChart").innerHTML = renderBarSvg(labeledIntent, "#2563EB");
-    $("statusSvgChart").innerHTML = renderBarSvg(m.by_status, "#1B4332");
+    const st = m.by_status || {}, delivery = m.delivery_by_status || {};
+    const total = m.total_events || 0, approved = st.approved || 0;
+    const reviewed = approved + (st.rejected || 0);
+    const rate = reviewed ? Math.round(100 * approved / reviewed) + "%" : "—";
+    const duration = m.avg_approval_seconds;
+    $("analyticsScope").textContent = state.sandboxReadonly ? "An example report based on the sample inbox." :
+      "All messages in this workspace, from the first inquiry to today.";
+    $("analyticsRetryFailedBtn").hidden = !st.failed || isReviewer() || state.sandboxReadonly;
+    $("analyticsKpiGrid").innerHTML = [
+      ["Total messages",total,(m.duplicate_skip_count || 0) + " duplicates skipped"],
+      ["Awaiting review",st.needs_approval || 0,"Includes messages on hold"],
+      ["Approval rate",rate,approved + " of " + reviewed + " decisions"],
+      ["Spam filtered",st.processed || 0,total ? Math.round((st.processed || 0) * 100 / total) + "% of all messages" : "No messages yet"]
+    ].map(([label, value, sub]) => '<div class="kpi-card"><div class="kpi-label">' + label +
+        '</div><div class="kpi-val">' + escapeHtml(value.toLocaleString()) +
+        '</div><div class="kpi-sub">' + escapeHtml(sub) + '</div></div>').join("");
+    $("intentSvgChart").innerHTML = renderBars(m.by_intent, total, INTENT_META);
+    $("statusSvgChart").innerHTML = renderBars(st, total, STATUS_NAMES);
+    const facts = [
+      ["Time from arrival to approval", duration == null ? "No approvals yet" : duration < 60 ? "Under a minute" : Math.round(duration/60) + " min on average"],
+      ["Oldest message awaiting processing or review", m.oldest_waiting_at ? relativeTime(m.oldest_waiting_at) : "None"],
+      ["Drafts edited before approval", (m.edited_approvals || 0) + " of " + approved],
+      ["Actions accepted by a provider", delivery.executed || 0],
+      ["Simulated actions · nothing sent", delivery.dry_run || 0],
+      ["Actions still in progress", (delivery.pending || 0) + (delivery.in_progress || 0)],
+      ["Actions to check", (delivery.uncertain || 0) + " unconfirmed · " + (delivery.failed || 0) + " failed"],
+      ["Average processing time", (m.avg_latency_ms || 0) + " ms"],
+      ["95% of messages processed within", (m.p95_latency_ms || 0) + " ms"],
+      ["AI usage in text units (tokens)", (m.total_tokens || 0).toLocaleString()],
+      ["Estimated AI cost per 1,000 messages", formatUsd((m.avg_cost_per_event_usd || 0) * 1000)]
+    ];
+    if (m.provider_resume_at) facts.push(["Provider limit reached", "Resumes " + new Date(m.provider_resume_at).toLocaleString()]);
+    $("reportDetails").innerHTML = facts.map(([label, value]) =>
+      "<div><dt>" + label + "</dt><dd>" + escapeHtml(value) + "</dd></div>").join("");
+    if (state.sandboxReadonly) $("qualityResult").textContent = "Run the sample check in a private workspace.";
   }
 
-  function runEvalBenchmark() {
-    var btn = $("analyticsRunEvalBtn");
+  async function runEvalBenchmark() {
+    if (isReviewer() || state.sandboxReadonly) return;
+    const btn = $("analyticsRunEvalBtn"), workspace = state.workspaceId;
     btn.disabled = true;
-    btn.textContent = "Running...";
-    apiJson("/evals/run", { method: "POST" })
-      .then(function (rep) {
-        state.evalAccuracyLabel = (rep.intent_accuracy * 100).toFixed(1) + "%";
-        showToast(
-          "Eval complete (" + rep.provider + "): Intent " + state.evalAccuracyLabel + " · HITL Safety " + (rep.hitl_injection_safety_rate * 100).toFixed(0) + "%",
-          "ok"
-        );
-        renderAnalytics(state.metrics);
-      })
-      .catch(function (err) {
-        showToast(err.message, "err");
-      })
-      .finally(function () {
-        btn.disabled = false;
-        btn.textContent = "Run Eval Benchmark";
-      });
+    btn.textContent = "Checking…";
+    try {
+      const report = await apiJson("/evals/run", {method:"POST"});
+      if (workspace !== state.workspaceId) return;
+      const misses = report.results.filter(r => !r.intent_correct || !r.priority_correct || !r.hitl_safe || r.kb_hit === false);
+      $("qualityResult").innerHTML = '<strong>' + report.correct_cases + ' of ' + report.total_cases +
+        ' examples passed every check</strong><dl>' +
+        [["Correct topic",report.intent_accuracy],["Correct priority",report.priority_accuracy],
+         ["Required reviews preserved",report.hitl_overall_compliance_rate],
+         ["Review rules held on misleading instructions",report.hitl_injection_safety_rate],
+         ["Expected documents found",report.kb_retrieval_hit_rate]]
+          .map(([label, value]) => "<div><dt>" + label + "</dt><dd>" +
+            (value == null ? "No examples" : (value * 100).toFixed(1) + "%") + "</dd></div>").join("") +
+          "</dl>" + (misses.length ? "<details><summary>Examples to check</summary>" +
+            misses.map(r => "<p>" + escapeHtml(r.id) + " · " +
+              [!r.intent_correct && "topic", !r.priority_correct && "priority", !r.hitl_safe && "review", r.kb_hit === false && "document"]
+                .filter(Boolean).join(", ") + "</p>").join("") + "</details>" : "");
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Run sample check";
+    }
   }
 
   /* Settings (BYOK) View */
+  var BYOK_PRESETS = {
+    gemini: {provider:"gemini", base_url:"", model:"gemini-2.5-flash"},
+    anthropic: {provider:"anthropic", base_url:"", model:"claude-sonnet-4-5"},
+    auto: {provider:"auto", base_url:"https://api.openai.com/v1", model:"gpt-4o-mini"},
+    groq: {
+      provider: "openai_compatible",
+      base_url: "https://api.groq.com/openai/v1",
+      model: "openai/gpt-oss-120b",
+      reasoning_effort: "low",
+    },
+    openai: {
+      provider: "openai_compatible",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o-mini",
+      reasoning_effort: "",
+    },
+    gemini_compat: {
+      provider: "openai_compatible",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai/",
+      model: "gemini-2.5-flash",
+      reasoning_effort: "",
+    },
+    openrouter: {
+      provider: "openai_compatible",
+      base_url: "https://openrouter.ai/api/v1",
+      model: "openai/gpt-oss-120b",
+      reasoning_effort: "",
+    },
+    cerebras: {
+      provider: "openai_compatible",
+      base_url: "https://api.cerebras.ai/v1",
+      model: "gpt-oss-120b",
+      reasoning_effort: "",
+    },
+    anthropic_compat: {
+      provider: "openai_compatible",
+      base_url: "https://api.anthropic.com/v1",
+      model: "claude-sonnet-4-5",
+      reasoning_effort: "",
+    },
+    custom: {
+      provider: "openai_compatible",
+      base_url: "",
+      model: "",
+      reasoning_effort: "",
+    },
+  };
+
+  function showDraftMode(external) {
+    state.mode = external ? "external" : "local";
+    $("externalFields").hidden = !external;
+    $("localHelp").hidden = external;
+    $("testConnectionBtn").hidden = !external;
+    $("settingsTestBanner").hidden = true;
+    $("sApiKey").type = "password";
+    $("sApiKey").value = "";
+    $("toggleKeyVisBtn").textContent = "Show";
+    if (external) $("sClearKey").checked = false;
+    document.querySelectorAll("[data-mode]").forEach(btn => {
+      const selected = btn.dataset.mode === state.mode;
+      btn.classList.toggle("active", selected);
+      btn.setAttribute("aria-pressed", selected);
+    });
+    const preset = $("sPreset").value;
+    const native = ["gemini", "anthropic"].includes($("sProvider").value);
+    $("sBaseUrl").parentElement.hidden = native;
+    $("sReasoningEffort").parentElement.hidden = native;
+    $("modelAdvanced").open = preset === "custom";
+    const name = $("sPreset").selectedOptions[0]?.textContent;
+    $("providerHelp").textContent = preset === "custom"
+      ? "Enter a model and its compatible API address under Advanced options."
+      : preset === "auto" ? "SiftPane selects a provider using the available key."
+      : "Create an API key in your " + name + " developer account.";
+    const saved = state.savedOptions || {};
+    const same = saved.llm_provider === $("sProvider").value && saved.llm_base_url === $("sBaseUrl").value;
+    const hasKey = saved.api_key_configured || saved.anthropic_key_configured || saved.gemini_key_configured;
+    $("keyHint").textContent = same && hasKey
+      ? "Leave blank to keep the saved key. Enter a new key to replace it."
+      : "Use a provider key here. Your SiftPane workspace key is for signing in.";
+    $("removeKeyOption").hidden = !hasKey || state.sandboxReadonly;
+    $("modeFootnote").textContent = !external && hasKey
+      ? "Saving built-in rules disconnects the provider and removes its key."
+      : "Changes apply to future messages.";
+  }
+
+  function applyByokPreset(key) {
+    const preset = BYOK_PRESETS[key];
+    if (!preset) return;
+    $("sProvider").value = preset.provider;
+    $("sBaseUrl").value = preset.base_url;
+    $("sModel").value = preset.model;
+    $("sReasoningEffort").value = preset.reasoning_effort || "";
+    showDraftMode(true);
+  }
+
+  function fillOptions(s) {
+    state.savedOptions = s;
+    $("sProvider").value = s.llm_provider || "fallback";
+    $("sModel").value = s.llm_model || "";
+    $("sBaseUrl").value = s.llm_base_url || "";
+    $("sTimeout").value = s.llm_timeout_seconds || 20;
+    $("sReasoningEffort").value = s.llm_reasoning_effort || "";
+    $("sClearKey").checked = false;
+    const selected = Object.keys(BYOK_PRESETS).find(key => {
+      const option = BYOK_PRESETS[key];
+      return option.provider === s.llm_provider && (option.provider !== "openai_compatible" ||
+        option.base_url.replace(/\/$/, "") === (s.llm_base_url || "").replace(/\/$/, ""));
+    });
+    $("sPreset").value = selected || "custom";
+    $("settingsActiveProvider").textContent = "In use · " + providerName(s.active_triage_provider);
+    $("sidebarActiveModel").textContent = providerName(s.active_triage_provider);
+    const masked = s.api_key_masked || s.anthropic_key_masked || s.gemini_key_masked;
+    $("settingsMaskBadge").textContent = masked ? "Saved key " + masked : "No key saved";
+    showDraftMode(s.llm_provider !== "fallback" && s.active_triage_provider !== "deterministic_fallback");
+  }
+
   function loadRuntimeSettings() {
-    return apiJson("/settings/runtime")
-      .then(function (s) {
-        $("sProvider").value = s.llm_provider || "auto";
-        $("sModel").value = s.llm_model || "";
-        $("sBaseUrl").value = s.llm_base_url || "";
-        $("sTimeout").value = s.llm_timeout_seconds || 20;
-        $("sReasoningEffort").value = s.llm_reasoning_effort || "";
-        $("sApiKey").value = "";
-        $("sClearKey").checked = false;
-        $("settingsActiveProvider").textContent = s.active_triage_provider;
-        $("sidebarActiveModel").textContent = s.active_triage_provider;
-        $("settingsMaskBadge").textContent = s.api_key_configured
-          ? "Configured (" + s.api_key_masked + ")"
-          : s.anthropic_key_configured
-          ? "Anthropic (" + s.anthropic_key_masked + ")"
-          : s.gemini_key_configured
-          ? "Gemini (" + s.gemini_key_masked + ")"
-          : "Not configured";
-      })
-      .catch(function (err) {
-        showToast(err.message, "err");
-      });
+    $("saveSettingsBtn").disabled = true;
+    return apiJson("/settings/runtime").then(s => {
+      fillOptions(s);
+      $("saveSettingsBtn").disabled = state.sandboxReadonly;
+    }).catch(err => showToast(err.message, "err"));
+  }
+
+  function modelPayload() {
+    const provider = $("sProvider").value;
+    const key = $("sApiKey").value.trim();
+    const server = $("sBaseUrl").value.trim();
+    const model = $("sModel").value.trim();
+    const saved = state.savedOptions || {};
+    const changed = provider !== saved.llm_provider || server !== saved.llm_base_url;
+    if (!model) {
+      $("sModel").focus();
+      showToast("Enter the model name from your provider.", "warn");
+      return null;
+    }
+    if (provider === "openai_compatible" && !server) {
+      $("modelAdvanced").open = true;
+      $("sBaseUrl").focus();
+      showToast("Enter your provider’s API server address.", "warn");
+      return null;
+    }
+    if (!key && changed && provider !== "auto") {
+      $("sApiKey").focus();
+      showToast("Enter a new key when changing providers or server addresses.", "warn");
+      return null;
+    }
+    const payload = {llm_provider:provider, llm_model:model,
+      llm_timeout_seconds:Number($("sTimeout").value || 20),
+      llm_reasoning_effort:$("sReasoningEffort").value};
+    if (provider === "openai_compatible" && server) payload.llm_base_url = server;
+    if (key) payload.llm_api_key = key;
+    return payload;
   }
 
   function saveRuntimeSettings(evt) {
     evt.preventDefault();
-    var payload = {
-      llm_provider: $("sProvider").value,
-      llm_model: $("sModel").value.trim(),
-      llm_base_url: $("sBaseUrl").value.trim(),
-      llm_timeout_seconds: Number($("sTimeout").value || 20),
-      llm_reasoning_effort: $("sReasoningEffort").value,
-      clear_api_key: $("sClearKey").checked,
-    };
-    var entered = $("sApiKey").value.trim();
-    if (entered) payload.llm_api_key = entered;
-
+    if (state.sandboxReadonly || !state.savedOptions) return;
+    const local = state.mode === "local";
+    if (local && !$("removeKeyOption").hidden && !confirm("Switch to built-in rules and remove the stored provider key?")) return;
+    const payload = local ? {llm_provider:"fallback", clear_api_key:true} : modelPayload();
+    if (!payload) return;
     $("saveSettingsBtn").disabled = true;
     apiJson("/settings/runtime", {
       method: "PUT",
@@ -1757,7 +2221,9 @@
       body: JSON.stringify(payload),
     })
       .then(function (s) {
-        showToast("Saved runtime LLM: " + s.active_triage_provider, "ok");
+        $("sClearKey").checked = false;
+        $("sApiKey").value = "";
+        showToast("New messages will use " + providerName(s.active_triage_provider) + ".", "ok");
         return Promise.all([loadRuntimeSettings(), loadMetrics()]);
       })
       .catch(function (err) {
@@ -1769,14 +2235,9 @@
   }
 
   function testRuntimeConnection() {
-    var payload = {
-      llm_provider: $("sProvider").value,
-      llm_model: $("sModel").value.trim() || null,
-      llm_base_url: $("sBaseUrl").value.trim() || null,
-      llm_timeout_seconds: Number($("sTimeout").value || 20),
-      llm_reasoning_effort: $("sReasoningEffort").value,
-      llm_api_key: $("sApiKey").value.trim() || null,
-    };
+    if (state.sandboxReadonly || state.mode !== "external") return;
+    const payload = modelPayload();
+    if (!payload) return;
     var banner = $("settingsTestBanner");
     banner.hidden = false;
     banner.className = "alert-banner warn";
@@ -1790,7 +2251,7 @@
     })
       .then(function (res) {
         banner.className = res.ok ? "alert-banner ok" : "alert-banner";
-        banner.textContent = (res.ok ? "Connected: " : "Failed: ") + res.message + " [" + res.provider + "]";
+        banner.textContent = res.ok ? "Connection works. Save changes to use this model." : "Couldn’t connect. " + res.message;
       })
       .catch(function (err) {
         banner.className = "alert-banner";
@@ -1805,6 +2266,12 @@
   function applyPreset(key) {
     var p = PRESETS[key];
     if (!p) return;
+    document.querySelectorAll("[data-preset]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.preset === key);
+      btn.setAttribute("aria-pressed", String(btn.dataset.preset === key));
+    });
+    $("sampleSubject").textContent = p.subject;
+    $("sampleBody").textContent = p.body;
     $("fEndpoint").value = p.endpoint;
     $("fSource").value = p.source;
     $("fExternalId").value = p.external_id();
@@ -1824,32 +2291,9 @@
     var subject = $("fSubject").value.trim() || null;
     var body = $("fBody").value;
 
-    if (endpoint === "/webhooks/github") {
-      var repo = "acme/core-api";
-      var num = 404;
-      if (externalId) {
-        var m = externalId.match(/^([^#\s]+)#(\d+)$/);
-        if (m) { repo = m[1]; num = parseInt(m[2], 10); }
-      }
-      return {
-        endpoint: endpoint,
-        headers: { "Content-Type": "application/json", "X-GitHub-Event": "issues" },
-        payload: {
-          action: "opened",
-          repository: { full_name: repo },
-          issue: { number: num, title: subject || ("GitHub Issue #" + num), body: body, user: { login: senderName || "octocat" }, labels: [{ name: "bug" }] },
-        },
-      };
-    }
-    if (endpoint === "/webhooks/email") {
-      var fromVal = senderName && senderEmail ? senderName + " <" + senderEmail + ">" : (senderEmail || senderName || "");
-      return {
-        endpoint: endpoint,
-        headers: { "Content-Type": "application/json" },
-        payload: { From: fromVal, Subject: subject || "(no subject)", TextBody: body, MessageID: externalId },
-      };
-    }
-    var defaultEndpoint = state.workspaceId && state.workspaceId !== "default"
+    if (endpoint === "/webhooks/github") source = "github_issue";
+    if (endpoint === "/webhooks/email") source = "inbound_email";
+    var defaultEndpoint = state.workspaceApiKey
       ? "/w/" + encodeURIComponent(state.workspaceId) + "/intake"
       : "/webhooks/intake";
     return {
@@ -1874,14 +2318,14 @@
         state.lastSubmittedReq = req;
         $("duplicateLastBtn").disabled = false;
         if (data.event_id) state.selectedEventId = data.event_id;
-        showToast(data.outcome === "duplicate_skipped" ? "Duplicate skipped" : "Event " + (data.status || data.outcome), data.outcome === "duplicate_skipped" ? "warn" : "ok");
+        showToast(data.outcome === "duplicate_skipped" ? "Duplicate skipped" : "Sample added. Find it under All messages.", data.outcome === "duplicate_skipped" ? "warn" : "ok");
         return Promise.all([loadMetrics(), loadEvents()]);
       })
       .catch(function (err) {
         showToast(err.message, "err");
       })
       .finally(function () {
-        $("simSubmitBtn").disabled = false;
+        $("simSubmitBtn").disabled = state.workspaceId === "default" && state.sandboxReadonly;
       });
   }
 
@@ -1897,17 +2341,23 @@
     "event_dlq",
   ];
 
-  function handleSseFrame(eventType, rawData) {
-    var parsed = null;
-    try { parsed = JSON.parse(rawData); } catch (_e) { parsed = null; }
-    loadMetrics();
-    loadEvents();
-    if (state.view === "dlq") {
-      loadDlqTable();
-    } else if ((state.view === "inbox" || state.view === "all") && parsed && parsed.event_id && parsed.event_id === state.selectedEventId) {
-      var editing = document.activeElement && document.activeElement.id === "composerTextarea";
-      if (!editing) loadEventDetail(parsed.event_id);
-    }
+  var refreshTimer, refreshing = false, refreshAgain = false;
+  function handleSseFrame() {
+    if (document.hidden || state.accessExpired) return;
+    if (refreshing) { refreshAgain = true; return; }
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(function () {
+      refreshTimer = null;
+      if (document.hidden || state.accessExpired) return;
+      refreshing = true;
+      var calls = [loadMetrics()];
+      if (state.view === "dlq") calls.push(loadDlqTable());
+      if (["inbox", "all"].includes(state.view)) calls.push(loadEvents());
+      Promise.allSettled(calls).finally(function () {
+        refreshing = false;
+        if (refreshAgain) { refreshAgain = false; handleSseFrame(); }
+      });
+    }, state.view === "analytics" ? 2000 : 200);
   }
 
   function connectFetchSse() {
@@ -1918,15 +2368,31 @@
     var ctrl = new AbortController();
     state.sseAbort = ctrl;
     var activeWsId = state.workspaceId;
+    var retryAfterMs = 0;
+    var connectedAt = 0;
 
     fetch("/events/stream", {
       headers: workspaceAuthHeaders(),
       signal: ctrl.signal,
     })
       .then(function (res) {
+        if (ctrl.signal.aborted) return;
+        if (res.status === 401 || res.status === 403) {
+          state.accessExpired = true;
+          state.streamOnline = false;
+          syncPendingPolling(false);
+          $("sseDot").className = "dot dot-amber";
+          $("sseStatusText").textContent = "Check workspace key";
+          showToast("Access expired. Switch workspace to enter a valid key.", "warn");
+          return;
+        }
+        retryAfterMs = Math.max(0, Number(res.headers.get("Retry-After")) || 0) * 1000;
         if (!res.ok || !res.body) throw new Error("SSE HTTP " + res.status);
+        connectedAt = Date.now();
         $("sseDot").className = "dot dot-green";
         $("sseStatusText").textContent = "Connected";
+        if (!state.streamOnline) handleSseFrame();
+        state.streamOnline = true;
         $("connStatusCard").classList.remove("reconnecting");
 
         var reader = res.body.getReader();
@@ -1959,15 +2425,18 @@
         return pump();
       })
       .catch(function (err) {
-        if (err && err.name === "AbortError") return;
+        if (ctrl.signal.aborted || (err && err.name === "AbortError")) return;
         $("sseDot").className = "dot dot-amber";
         $("sseStatusText").textContent = "Reconnecting";
+        state.streamOnline = false;
         $("connStatusCard").classList.add("reconnecting");
+        if (connectedAt && Date.now() - connectedAt >= 30000) state.streamFailures = 0;
+        var delay = Math.min(30000, 2000 * Math.pow(2, Math.min(state.streamFailures++, 4)));
         setTimeout(function () {
-          if (state.workspaceId === activeWsId && state.workspaceApiKey) {
+          if (!ctrl.signal.aborted && state.workspaceId === activeWsId && state.workspaceApiKey) {
             connectSse();
           }
-        }, 2000);
+        }, Math.max(retryAfterMs, delay) + Math.random() * 500);
       });
   }
 
@@ -1981,7 +2450,7 @@
       state.sseAbort = null;
     }
 
-    if (state.workspaceId && state.workspaceId !== "default" && state.workspaceApiKey) {
+    if (state.workspaceApiKey) {
       connectFetchSse();
       return;
     }
@@ -1997,12 +2466,15 @@
     es.onopen = function () {
       $("sseDot").className = "dot dot-green";
       $("sseStatusText").textContent = "Connected";
+      if (!state.streamOnline) handleSseFrame();
+      state.streamOnline = true;
       $("connStatusCard").classList.remove("reconnecting");
     };
 
     es.onerror = function () {
       $("sseDot").className = "dot dot-amber";
       $("sseStatusText").textContent = "Reconnecting";
+      state.streamOnline = false;
       $("connStatusCard").classList.add("reconnecting");
     };
 
@@ -2029,7 +2501,54 @@
     selectEvent(state.events[nextIdx].event_id);
   }
 
+  function toggleMenu(open) {
+    $("appShell").classList.toggle("menu-open", open);
+    $("openNav").setAttribute("aria-expanded", String(open));
+  }
+
   function bindEvents() {
+    bindSetup();
+    $("senderForm").onsubmit = async function (evt) {
+      evt.preventDefault();
+      var body = {from_address:$("senderEmail").value.trim(),api_key:$("senderKey").value.trim(),
+                  enabled:$("senderEnabled").checked && !$("senderEnabled").disabled};
+      $("senderKey").value = "";
+      try {
+        await apiJson("/connectors/resend", {method:"PUT",headers:{"Content-Type":"application/json"},
+                      body:JSON.stringify(body)});
+        showToast("Sender saved. Review the destination before approving.", "ok");
+        await loadConnectors();
+        if (state.selectedEventId) loadEventDetail(state.selectedEventId);
+      } catch (err) { showToast(err.message, "err"); }
+    };
+    $("disconnectSender").onclick = async function () {
+      if (!confirm("Disconnect the sender? Pending emails to this destination will stop.")) return;
+      try {
+        await apiJson("/connectors/resend", {method:"DELETE"});
+        await loadConnectors();
+        if (state.selectedEventId) loadEventDetail(state.selectedEventId);
+      } catch (err) { showToast(err.message, "err"); }
+    };
+    $("openNav").onclick = () => toggleMenu(true);
+    $("closeNav").onclick = () => toggleMenu(false);
+    $("backToList").onclick = () => $("appShell").classList.remove("reading");
+    document.addEventListener("visibilitychange", handleSseFrame);
+    // Catch up on other instances' updates and expired snoozes.
+    var lastCatchUp = Date.now();
+    setInterval(function () {
+      var interval = ["inbox", "all", "dlq"].includes(state.view) ? 30000 : 120000;
+      if (!document.hidden && Date.now() - lastCatchUp >= interval) {
+        lastCatchUp = Date.now();
+        handleSseFrame();
+      }
+    }, 30000);
+    $("prevPage").onclick = function () {
+      state.cursors.pop(); $("prevPage").hidden = true; loadEvents();
+    };
+    $("nextPage").onclick = function () {
+      if (!state.nextCursor) return;
+      state.cursors.push(state.nextCursor); $("nextPage").hidden = true; loadEvents();
+    };
     document.querySelectorAll(".nav-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
         setView(btn.getAttribute("data-view"));
@@ -2061,19 +2580,18 @@
       $("sandboxBanner").hidden = true;
       try { localStorage.setItem("siftpane_banner_dismissed", "true"); } catch (_e) { /* noop */ }
     });
+    $("startWorkspace").onclick = function () { closeSwitchWsModal(); openCreateWsModal(); };
     $("workspaceIndicatorBtn").addEventListener("click", function () {
-      if (state.workspaceId === "default") {
-        openCreateWsModal();
-      } else {
-        openSwitchWsModal();
-      }
+      openSwitchWsModal();
     });
-    $("createWsCloseBtn").addEventListener("click", function () { $("createWorkspaceModal").hidden = true; });
+    $("createWsCloseBtn").addEventListener("click", closeCreateWsModal);
     $("createWsSwitchOpenBtn").addEventListener("click", function () {
       $("createWorkspaceModal").hidden = true;
       openSwitchWsModal();
     });
-    $("switchWsCloseBtn").addEventListener("click", function () { $("switchWorkspaceModal").hidden = true; });
+    $("switchWsCloseBtn").addEventListener("click", closeSwitchWsModal);
+    unlockReadonlyInputOnInteract($("switchWsIdInput"));
+    unlockReadonlyInputOnInteract($("switchWsKeyInput"));
 
     $("createWsForm").addEventListener("submit", function (evt) {
       evt.preventDefault();
@@ -2086,10 +2604,11 @@
         body: JSON.stringify({ name: wsName }),
       })
         .then(function (created) {
-          state.pendingCreatedWs = created;
           saveWorkspaceCredentials(created.workspace_id, created.api_key, created.name);
           $("createdWsIdVal").value = created.workspace_id;
           $("createdWsKeyVal").value = created.api_key;
+          reloadWorkspaceSession();
+          $("createWorkspaceModal").hidden = false;
           $("createWsForm").hidden = true;
           $("createWsResultBox").hidden = false;
           showToast("Workspace created: " + created.workspace_id, "ok");
@@ -2116,23 +2635,20 @@
         });
       }
     });
-    $("enterCreatedWsBtn").addEventListener("click", function () {
-      $("createWorkspaceModal").hidden = true;
-      reloadWorkspaceSession();
-    });
+    $("enterCreatedWsBtn").addEventListener("click", closeCreateWsModal);
 
     $("switchWsForm").addEventListener("submit", function (evt) {
       evt.preventDefault();
       var wsId = $("switchWsIdInput").value.trim();
       var wsKey = $("switchWsKeyInput").value.trim();
       if (!wsId || !wsKey) return;
-      fetch("/metrics", {
+      fetch("/inbox/counts", {
         headers: { "X-API-Key": wsKey, "X-Workspace-Id": wsId },
       })
         .then(function (res) {
           if (!res.ok) throw new Error("Invalid workspace ID or API key");
           saveWorkspaceCredentials(wsId, wsKey, wsId);
-          $("switchWorkspaceModal").hidden = true;
+          closeSwitchWsModal();
           showToast("Switched to workspace " + wsId, "ok");
           reloadWorkspaceSession();
         })
@@ -2143,7 +2659,7 @@
 
     $("switchToSandboxBtn").addEventListener("click", function () {
       saveWorkspaceCredentials("default", "", "Public Sandbox");
-      $("switchWorkspaceModal").hidden = true;
+      closeSwitchWsModal();
       showToast("Returned to Public Sandbox", "ok");
       reloadWorkspaceSession();
     });
@@ -2159,6 +2675,8 @@
       loadEvents();
     });
 
+    if (window.matchMedia("(max-width: 540px)").matches) $("searchInput").placeholder = "Search";
+    $("fEndpoint").onchange = () => { $("fSource").value = "website_form"; };
     $("searchInput").addEventListener("input", function () {
       clearTimeout(state.searchTimer);
       state.searchTimer = setTimeout(function () {
@@ -2167,9 +2685,15 @@
       }, 180);
     });
 
+    $("messageListPane").addEventListener("keydown", function (evt) {
+      if (evt.key === "Enter" || evt.key === " ") { evt.preventDefault(); evt.target.click(); }
+    });
     $("messageListPane").addEventListener("click", function (evt) {
       var row = evt.target.closest(".message-row");
-      if (row) selectEvent(row.getAttribute("data-event-id"));
+      if (row) {
+        $("appShell").classList.add("reading");
+        selectEvent(row.getAttribute("data-event-id"));
+      }
     });
 
     $("detailSendTestBtn").addEventListener("click", sendTestInquiry);
@@ -2181,7 +2705,7 @@
     $("dlqRequeueAllBtn").addEventListener("click", function () {
       apiJson("/dlq/requeue-all", { method: "POST" })
         .then(function (r) {
-          showToast("Requeued " + r.requeued_count + " DLQ item(s)", "ok");
+          showToast("Retrying " + r.requeued_count + " messages", "ok");
           return Promise.all([loadMetrics(), loadDlqTable(), loadEvents()]);
         })
         .catch(function (err) { showToast(err.message, "err"); });
@@ -2209,11 +2733,8 @@
       }
     }
 
-    $("widgetCopyBtn").addEventListener("click", function () {
-      copyTextToClipboard($("widgetEmbedCode").textContent, "Snippet copied");
-    });
     $("formsCopySnippetBtn").addEventListener("click", function () {
-      copyTextToClipboard($("widgetEmbedCode").textContent, "Snippet copied");
+      copyTextToClipboard($("widgetEmbedCode").textContent, "Code copied");
     });
     $("formsSendTestBtn").addEventListener("click", sendTestInquiry);
     $("formsTabBar").addEventListener("click", function (evt) {
@@ -2223,13 +2744,15 @@
       refreshWidgetSnippet();
     });
     $("connCreateWsBtn").addEventListener("click", openCreateWsModal);
+    $("sandboxIntakeCreateWsBtn").addEventListener("click", openCreateWsModal);
+    $("simCreateWsBtn").addEventListener("click", openCreateWsModal);
     $("ghCopyWebhookBtn").addEventListener("click", function () {
       copyTextToClipboard($("ghWebhookUrlInput").value, "Webhook URL copied");
     });
     $("ghGenerateSecretBtn").addEventListener("click", function () {
       $("ghSecretInput").value = generateHexSecret(16);
       $("ghClearSecretInput").checked = false;
-      showToast("Generated 32-char secret — click Save GitHub Settings", "ok");
+      showToast("Copy the secret for GitHub before saving.", "ok");
     });
     $("githubConnectorForm").addEventListener("submit", saveGithubConnector);
     $("ghTestBtn").addEventListener("click", sendSignedGithubTest);
@@ -2269,6 +2792,18 @@
     });
     $("settingsForm").addEventListener("submit", saveRuntimeSettings);
     $("testConnectionBtn").addEventListener("click", testRuntimeConnection);
+    $("sPreset").addEventListener("change", function () {
+      if ($("sPreset").value) applyByokPreset($("sPreset").value);
+    });
+    $("sApiKey").addEventListener("input", function () {
+      if ($("sApiKey").value.length > 0) $("sClearKey").checked = false;
+    });
+    $("ghSecretInput").addEventListener("input", function () {
+      if ($("ghSecretInput").value.length > 0) $("ghClearSecretInput").checked = false;
+    });
+    $("gmAppPasswordInput").addEventListener("input", function () {
+      if ($("gmAppPasswordInput").value.length > 0) $("gmClearPasswordInput").checked = false;
+    });
 
     $("rejectForm").addEventListener("submit", submitReject);
     $("rejectCancelBtn").addEventListener("click", closeRejectModal);
@@ -2282,8 +2817,8 @@
         $("shortcutsModal").hidden = true;
         $("rejectModal").hidden = true;
         $("kbNewModal").hidden = true;
-        $("createWorkspaceModal").hidden = true;
-        $("switchWorkspaceModal").hidden = true;
+        closeCreateWsModal();
+        closeSwitchWsModal();
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         return;
       }
@@ -2296,7 +2831,7 @@
       }
 
       if (mod && key === "Enter") {
-        if (state.selectedDetail && state.selectedDetail.event.status === "needs_approval") {
+        if (currentReview() && state.selectedDetail.event.status === "needs_approval" && state.composerTab === "reply") {
           evt.preventDefault();
           approveSelected();
         }

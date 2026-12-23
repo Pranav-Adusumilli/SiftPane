@@ -50,7 +50,7 @@
     ":host { all: initial; font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }\n" +
     "* { box-sizing: border-box; }\n" +
     ".sp-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }\n" +
-    ".sp-panel { width: 340px; max-width: calc(100vw - 32px); background: " + bg + "; color: " + ink + "; border: 1px solid " + border + "; border-radius: 10px; box-shadow: 0 12px 32px rgba(15,23,42,0.12); overflow: hidden; display: none; }\n" +
+    ".sp-panel { width: 340px; max-width: calc(100vw - 32px); background: " + bg + "; color: " + ink + "; border: 1px solid " + border + "; border-radius: 10px; box-shadow: 0 12px 32px rgba(15,23,42,0.12); max-height: calc(100vh - 90px); max-height: calc(100dvh - 90px); overflow-y: auto; display: none; }\n" +
     ".sp-panel.open { display: block; }\n" +
     ".sp-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid " + border + "; background: " + bgSub + "; }\n" +
     ".sp-title { font-size: 13px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }\n" +
@@ -66,7 +66,7 @@
     ".sp-submit:hover:not(:disabled) { background: " + btnHover + "; border-color: " + btnHover + "; }\n" +
     ".sp-submit:disabled { opacity: 0.6; cursor: not-allowed; }\n" +
     ".sp-status { font-size: 12px; line-height: 1.4; min-height: 16px; color: " + muted + "; }\n" +
-    ".sp-status.ok { color: #166534; }\n" +
+    ".sp-status:empty { display: none; } .sp-status.ok { color: #166534; }\n" +
     ".sp-status.err { color: #DC2626; }\n" +
     ".sp-trigger { display: inline-flex; align-items: center; gap: 8px; background: " + btnBg + "; color: " + btnInk + "; border: 1px solid " + btnBg + "; border-radius: 8px; padding: 10px 15px; font-size: 13px; font-weight: 500; cursor: pointer; box-shadow: 0 4px 12px rgba(15,23,42,0.14); }\n" +
     ".sp-trigger:hover { background: " + btnHover + "; border-color: " + btnHover + "; }\n";
@@ -80,12 +80,12 @@
         '<button type="button" class="sp-close" id="spClose" aria-label="Close">&times;</button>' +
       "</div>" +
       '<form class="sp-form" id="spForm">' +
-        '<div class="sp-field"><label class="sp-label">Name</label><input class="sp-input" id="spName" placeholder="Alex Rivera" /></div>' +
-        '<div class="sp-field"><label class="sp-label">Email</label><input class="sp-input" id="spEmail" type="email" placeholder="alex@company.com" required /></div>' +
-        '<div class="sp-field"><label class="sp-label">Subject</label><input class="sp-input" id="spSubject" placeholder="Project inquiry or question" required /></div>' +
-        '<div class="sp-field"><label class="sp-label">Message</label><textarea class="sp-textarea" id="spBody" placeholder="How can we help?" required></textarea></div>' +
+        '<div class="sp-field"><label class="sp-label" for="spName">Name</label><input class="sp-input" id="spName" placeholder="Alex Rivera" /></div>' +
+        '<div class="sp-field"><label class="sp-label" for="spEmail">Email</label><input class="sp-input" id="spEmail" type="email" placeholder="alex@company.com" required /></div>' +
+        '<div class="sp-field"><label class="sp-label" for="spSubject">Subject</label><input class="sp-input" id="spSubject" placeholder="Project inquiry or question" required /></div>' +
+        '<div class="sp-field"><label class="sp-label" for="spBody">Message</label><textarea class="sp-textarea" id="spBody" placeholder="How can we help?" required></textarea></div>' +
         '<button type="submit" class="sp-submit" id="spSubmit">Send Message</button>' +
-        '<div class="sp-status" id="spStatus"></div>' +
+        '<div class="sp-status" role="status" id="spStatus"></div>' +
       "</form>" +
     "</div>" +
     '<button type="button" class="sp-trigger" id="spTrigger">' +
@@ -106,11 +106,26 @@
   var statusEl = shadow.getElementById("spStatus");
   var submitBtn = shadow.getElementById("spSubmit");
 
+  const preview = scriptEl && scriptEl.getAttribute("data-preview") === "true";
+  if (preview) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Preview only";
+    form.querySelectorAll("input, textarea").forEach(field => { field.readOnly = true; });
+  }
+  if (scriptEl?.hasAttribute("data-preview") && window.self !== window.top) {
+    panel.classList.add("open");
+  }
+  trigger.setAttribute("aria-controls", "spPanel");
+  trigger.setAttribute("aria-expanded", String(panel.classList.contains("open")));
+
   function toggle(forceOpen) {
     var open = typeof forceOpen === "boolean" ? forceOpen : !panel.classList.contains("open");
     panel.classList.toggle("open", open);
+    trigger.setAttribute("aria-expanded", String(open));
     if (open) {
       shadow.getElementById("spName").focus();
+    } else {
+      trigger.focus();
     }
   }
 
@@ -119,11 +134,13 @@
 
   form.addEventListener("submit", function (evt) {
     evt.preventDefault();
+    if (preview) return;
     submitBtn.disabled = true;
     statusEl.className = "sp-status";
     statusEl.textContent = "Sending...";
 
-    var extId = "widget_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+    var extId = form.dataset.submissionId || ("widget_" + crypto.randomUUID());
+    form.dataset.submissionId = extId;
     var payload = {
       source: "embed_widget",
       external_id: extId,
@@ -133,9 +150,11 @@
       body: shadow.getElementById("spBody").value,
       metadata: {
         adapter: "embed_widget",
-        page_url: window.location.href
+        page_url: window.location.origin + window.location.pathname
       }
     };
+
+    if (scriptEl?.hasAttribute("data-preview")) payload.metadata.submitted_from = "ui_test_cta";
 
     fetch(endpoint, {
       method: "POST",
@@ -144,7 +163,8 @@
     })
       .then(function (res) {
         return res.json().then(function (data) {
-          return { ok: res.ok, data: data };
+          if (res.status === 409) delete form.dataset.submissionId;
+          return { ok: res.ok && Boolean(data.event_id), data: data };
         });
       })
       .then(function (result) {
@@ -153,11 +173,12 @@
         }
         statusEl.className = "sp-status ok";
         statusEl.textContent = "Message received. Reference: " + String(result.data.event_id).slice(0, 10);
+        delete form.dataset.submissionId;
         form.reset();
       })
       .catch(function (err) {
         statusEl.className = "sp-status err";
-        statusEl.textContent = err.message || "Unable to submit message";
+        statusEl.textContent = "We couldn’t confirm delivery. Please try again.";
       })
       .finally(function () {
         submitBtn.disabled = false;

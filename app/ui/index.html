@@ -3,23 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SiftPane — Intelligent Inquiry Triage</title>
-  <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg" />
+  <title>SiftPane — Inquiry inbox</title>
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/ui/favicon.svg?v=panes-1" />
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
-<body>
+<body data-demo="false">
   <div class="shell" id="appShell">
     <!-- Left Sidebar (240px) -->
-    <aside class="sidebar" aria-label="Primary Navigation">
+    <aside id="navigation" class="sidebar" aria-label="Primary Navigation">
       <div class="brand-header">
-        <svg class="brand-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="20" height="20" rx="6" fill="#2563EB" />
-          <path d="M7.5 9h9M9 12.5h6M10.5 16h3" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" />
-        </svg>
-        <span class="brand-name">SiftPane</span>
+        <img class="brand-svg" width="32" height="32" src="/ui/favicon.svg?v=panes-1" alt="">
+        <span class="brand-name">SiftPane</span><button class="mobile-only" id="closeNav">Close</button>
       </div>
 
       <nav class="nav-list">
+        <div class="nav-heading">Messages</div>
         <button type="button" class="nav-btn active" data-view="inbox">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
@@ -31,7 +29,7 @@
         <button type="button" class="nav-btn" data-view="all">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-            <span>All Events</span>
+            <span>All messages</span>
           </span>
           <span class="nav-badge" id="navAllCount">0</span>
         </button>
@@ -39,15 +37,16 @@
         <button type="button" class="nav-btn" data-view="dlq">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            <span>Dead-Letter Queue</span>
+            <span>Needs attention</span>
           </span>
           <span class="nav-badge" id="navDlqCount">0</span>
         </button>
 
+        <div class="nav-heading">Workspace</div>
         <button type="button" class="nav-btn" data-view="kb">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-            <span>Knowledge Base</span>
+            <span>Knowledge base</span>
           </span>
           <span class="nav-badge" id="navKbCount">0</span>
         </button>
@@ -55,14 +54,14 @@
         <button type="button" class="nav-btn" data-view="widget">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-            <span>Widget &amp; Connectors</span>
+            <span>Connections</span>
           </span>
         </button>
 
         <button type="button" class="nav-btn" data-view="analytics">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-            <span>Analytics &amp; Evals</span>
+            <span>Analytics</span>
           </span>
         </button>
 
@@ -75,7 +74,7 @@
       </nav>
 
       <div class="sidebar-cta-wrap">
-        <button type="button" class="btn-cta sync-gmail-btn" id="syncGmailBtn" data-action="syncGmailInbox">
+        <button type="button" class="sync-gmail-btn" hidden id="syncGmailBtn" data-action="syncGmailInbox">
           <span class="nav-btn-left">
             <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
             <span>Sync Gmail</span>
@@ -96,7 +95,7 @@
       </div>
 
       <div class="sidebar-footer">
-        <button type="button" class="conn-card" id="connStatusCard" title="Open Model &amp; BYOK Settings">
+        <button type="button" class="conn-card" id="connStatusCard" title="Open drafting settings">
           <span class="conn-info">
             <span class="conn-top">
               <span class="dot dot-gray" id="sseDot"></span>
@@ -113,16 +112,19 @@
     <div class="main-column">
       <!-- Top Header Bar (56px) -->
       <header class="topbar">
+        <button type="button" class="mobile-only" aria-controls="navigation" aria-expanded="false" id="openNav">Menu</button>
+        <button type="button" class="mobile-only" id="backToList">Inbox</button>
+        <div id="pageCrumb" hidden>Workspace <span aria-hidden="true">/</span><span id="pageName"></span></div>
         <div class="global-search">
           <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <input id="searchInput" type="search" placeholder="Search messages, senders, or content..." />
+          <input id="searchInput" type="search" aria-label="Search messages or people" placeholder="Search messages or people" />
           <span class="global-search-hints"><kbd class="shortcut-search-kbd">Ctrl+K</kbd><kbd>/</kbd></span>
         </div>
 
         <div class="topbar-actions">
           <button type="button" class="ws-pill-btn" id="workspaceIndicatorBtn" title="Manage or switch workspace">
             <span class="dot dot-gray" id="workspaceIndicatorDot"></span>
-            <span id="workspaceIndicatorLabel">Public Sandbox</span>
+            <span id="workspaceIndicatorLabel">Workspace</span>
           </button>
           <button type="button" id="refreshAllBtn" title="Refresh inbox">
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -134,24 +136,23 @@
         </div>
       </header>
 
-      <!-- Public Sandbox Banner (dismissible when on default workspace) -->
-      <div class="sandbox-banner" id="sandboxBanner">
+      <div class="sandbox-banner" id="sandboxBanner" hidden>
         <div class="sandbox-banner-text">
-          <strong>Public Sandbox</strong> (shared demo &mdash; don&rsquo;t paste real secrets) &middot;
-          <button type="button" class="inline-link-btn" id="bannerCreateWsBtn">Create Private Workspace</button> &middot;
-          <button type="button" class="inline-link-btn" id="bannerSwitchWsBtn">Switch Workspace</button>
+          <span id="demoCaption">This demo shows sample messages only.</span>
+          <button type="button" class="inline-link-btn" id="bannerCreateWsBtn">Create a private workspace</button>
+          <button type="button" class="inline-link-btn" id="bannerSwitchWsBtn">Switch workspace</button>
         </div>
         <button type="button" class="btn-sm" id="dismissSandboxBannerBtn" title="Dismiss banner">&times;</button>
       </div>
 
       <!-- Workspace Root -->
       <main class="workspace-root">
-        <!-- View 1: Inbox & All Events -->
+        <!-- View 1: Inbox & All messages -->
         <section class="inbox-view" id="viewInbox">
           <div class="filter-bar">
             <div class="filter-pills" id="statusPillBar">
-              <button type="button" class="filter-pill active" data-status="needs_approval">Needs Approval <span class="pill-count" id="pillNeedsApproval">0</span></button>
-              <button type="button" class="filter-pill" data-status="queued">Queued <span class="pill-count" id="pillQueued">0</span></button>
+              <button type="button" class="filter-pill active" data-status="needs_approval">To review <span class="pill-count" id="pillNeedsApproval">0</span></button>
+              <button type="button" class="filter-pill" data-status="queued">In progress <span class="pill-count" id="pillQueued">0</span></button>
               <button type="button" class="filter-pill" data-status="approved">Approved <span class="pill-count" id="pillApproved">0</span></button>
               <button type="button" class="filter-pill" data-status="processed">Spam <span class="pill-count" id="pillSpam">0</span></button>
               <button type="button" class="filter-pill" data-status="failed">Failed <span class="pill-count" id="pillFailed">0</span></button>
@@ -159,13 +160,15 @@
             </div>
 
             <div class="intent-filter-wrap">
-              <label for="intentFilter">Intent:</label>
+              <button id="prevPage" aria-label="Previous page" hidden>‹</button>
+              <button id="nextPage" aria-label="Next page" hidden>›</button>
+              <label for="intentFilter">Topic</label>
               <select id="intentFilter">
-                <option value="">All Intents</option>
-                <option value="client_project">Sales Lead</option>
-                <option value="support_bug">Bug Report</option>
+                <option value="">All topics</option>
+                <option value="client_project">Sales inquiry</option>
+                <option value="support_bug">Bug report</option>
                 <option value="partnership">Partnership</option>
-                <option value="other">Support / General</option>
+                <option value="other">Support</option>
                 <option value="spam">Spam</option>
               </select>
             </div>
@@ -181,25 +184,24 @@
                 <div class="empty-icon-box">
                   <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
                 </div>
-                <h3>Select a message to triage</h3>
-                <p>Navigate with <kbd>J</kbd> / <kbd>K</kbd>, edit reply with <kbd>E</kbd>, or send a test inquiry to populate your inbox.</p>
-                <button type="button" class="btn-cta" id="detailSendTestBtn">Send Test Inquiry</button>
-                <span hidden>Action Executions</span>
+                <h3>Select a message to review</h3>
+                <p>Choose a message to view its details and suggested reply.</p>
+                <button type="button" class="btn-cta" id="detailSendTestBtn">Add a sample inquiry</button>
               </div>
               <div class="detail-container" id="detailContainer" hidden></div>
             </div>
           </div>
         </section>
 
-        <!-- View 2: Dead-Letter Queue -->
+        <!-- View 2: Needs attention -->
         <section class="page-scroll" id="viewDlq" hidden>
           <div class="page-wrap">
             <div class="page-head">
               <div>
-                <h1>Dead-Letter Queue</h1>
-                <p>Events that exhausted retry attempts or encountered non-retryable payload errors.</p>
+                <h1>Needs attention</h1>
+                <p>SiftPane couldn’t finish processing these messages. Check the reason, fix the issue and try again. A retry won’t send a reply.</p>
               </div>
-              <button type="button" class="btn-cta" id="dlqRequeueAllBtn">Requeue All DLQ</button>
+              <button type="button" class="btn-cta" id="dlqRequeueAllBtn">Retry all</button>
             </div>
 
             <div class="card">
@@ -208,7 +210,7 @@
                   <tr>
                     <th>Sender</th>
                     <th>Subject / Source</th>
-                    <th>Failure Reason</th>
+                    <th>What happened</th>
                     <th>Retries</th>
                     <th>Updated</th>
                     <th>Action</th>
@@ -220,24 +222,30 @@
           </div>
         </section>
 
-        <!-- View 3: Knowledge Base -->
+        <!-- View 3: Knowledge base -->
         <section class="page-scroll" id="viewKb" hidden>
           <div class="page-wrap">
             <div class="page-head">
               <div>
-                <h1>Knowledge Base</h1>
-                <p>Edit Markdown documents in <code>knowledge_base/</code>. Saving automatically triggers SQLite FTS5 reindexing.</p>
+                <h1>Knowledge base</h1>
+                <p>Save answers, policies and pricing here. SiftPane looks for relevant passages when it prepares each new draft.</p>
               </div>
               <div class="composer-actions">
-                <span class="badge badge-neutral tabular" id="kbChunksBadge">0 chunks</span>
-                <button type="button" id="kbNewDocBtn">+ New Doc</button>
+                <span class="badge badge-neutral tabular" id="kbChunksBadge">0 searchable sections</span>
+                <button type="button" class="btn-cta" id="kbNewDocBtn">+ New document</button>
               </div>
             </div>
 
+            <details class="advanced tips"><summary>What should I add?</summary>
+              <p>Start with a question customers ask often. Write the answer in plain language and include any exceptions. Use a heading for each topic.</p>
+              <blockquote>How long does delivery take?<br>Standard orders arrive in 3–5 business days. Custom orders take up to two weeks.</blockquote>
+              <p>Save changes to make them available for future replies. Earlier drafts stay as they were. Review the sources on each message before approving.</p>
+            </details>
+            <p class="demo-info" id="kbDemo" hidden>These are example documents. <button type="button" class="inline-link-btn" data-create>Create a private workspace</button> to add your own.</p>
             <div class="kb-split">
               <div class="card">
                 <div class="card-head">
-                  <h2 class="card-title">Files</h2>
+                  <h2 class="card-title">Documents</h2>
                   <span class="card-meta-mono" id="kbFileCount">0</span>
                 </div>
                 <div class="card-body">
@@ -250,11 +258,11 @@
                   <h2 class="card-title mono" id="kbActiveFilename">Select a file</h2>
                   <div class="composer-actions">
                     <button type="button" class="btn-outline-danger btn-sm" id="kbDeleteBtn" disabled>Delete</button>
-                    <button type="button" class="btn-cta btn-sm" id="kbSaveBtn" disabled>Save &amp; Reindex</button>
+                    <button type="button" class="btn-cta btn-sm" id="kbSaveBtn" disabled>Save changes</button>
                   </div>
                 </div>
                 <div class="card-body">
-                  <textarea class="kb-editor" id="kbEditorTextarea" placeholder="Select or create a Markdown document..."></textarea>
+                  <textarea class="kb-editor" id="kbEditorTextarea" aria-label="Document text" placeholder="Add a document to get started." disabled></textarea>
                 </div>
               </div>
             </div>
@@ -263,190 +271,118 @@
 
         <!-- View 4: Widget & Connectors -->
         <section class="page-scroll" id="viewWidget" hidden>
-          <div class="page-wrap">
-            <div class="page-head">
-              <div>
-                <h1>Widget &amp; Connectors</h1>
-                <p>Connect your website forms, GitHub repositories, and email channels directly to the active workspace.</p>
+          <div class="page-wrap connections">
+            <button type="button" id="sourcesBack" class="back-link" hidden>← All connections</button>
+            <div id="sourceList">
+              <div class="page-head"><div>
+                  <h1 tabindex="-1">Connections</h1>
+                  <p>Choose how messages reach your inbox and how approved replies go out.</p>
+              </div></div>
+              <div id="connectorsSandboxNote" class="demo-info" hidden>Explore each setup here. Connect accounts in a <button type="button" class="inline-link-btn" id="connCreateWsBtn">private workspace</button>.</div>
+              <h2 class="group-label">Receive messages</h2>
+              <div class="source-list">
+                <button type="button" class="source-row" data-open-source="forms" aria-controls="setup-forms">
+                  <span class="source-art forms"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M7 6.5h.1M9.5 6.5h.1M7 13h10M7 16h6"/></svg></span>
+                  <span class="source-copy"><strong>Website &amp; forms</strong><span>Add a contact button, embed a form or link Google Forms.</span></span>
+                  <span class="source-state"><span class="dot" id="connDotForms"></span><span id="connTextForms">Checking…</span></span>
+                  <svg viewBox="0 0 24 24" class="icon chevron" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
+                <button type="button" class="source-row" data-open-source="gmail" aria-controls="setup-gmail">
+                  <span class="source-art gmail"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6M7 18v-8m10 8v-8"/></svg></span>
+                  <span class="source-copy"><strong>Gmail</strong><span>Bring incoming emails into your inbox for review.</span></span>
+                  <span class="source-state"><span class="dot" id="connDotGmail"></span><span id="connTextGmail">Checking…</span></span>
+                  <svg viewBox="0 0 24 24" class="icon chevron" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
+                <button type="button" class="source-row" data-open-source="github" aria-controls="setup-github">
+                  <span class="source-art github"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="5" r="2.5"/><circle cx="12" cy="19" r="2.5"/><path d="M6 8v1c0 5 6 2 6 7m6-8v1c0 5-6 2-6 7"/></svg></span>
+                  <span class="source-copy"><strong>GitHub</strong><span>Follow new issues and comments from a repository.</span></span>
+                  <span class="source-state"><span class="dot" id="connDotGithub"></span><span id="connTextGithub">Checking…</span></span>
+                  <svg viewBox="0 0 24 24" class="icon chevron" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
               </div>
-              <button type="button" id="widgetCopyBtn">Copy Embed Snippet</button>
+              <h2 class="group-label">Send replies</h2>
+              <div class="source-list"><button type="button" class="source-row" data-open-source="sender" aria-controls="setup-sender">
+                  <span class="source-art sender"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 21 3l-7 18-3-8zM11 13 21 3"/></svg></span>
+                  <span class="source-copy"><strong>Outgoing email</strong><span>Send approved replies from your own address.</span></span>
+                  <span class="source-state"><span class="dot" id="connDotEmail"></span><span id="connTextEmail">Checking…</span></span>
+                  <svg viewBox="0 0 24 24" class="icon chevron" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+              </button></div>
+              <h2 class="group-label">Try it first</h2>
+              <div class="source-list"><button type="button" class="source-row" data-open-source="samples" aria-controls="setup-samples">
+                  <span class="source-art samples"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8M10 3v6l-6 10q0 2 2 2h12q2 0 2-2L14 9V3M8 14h8"/></svg></span>
+                  <span class="source-copy"><strong>Test an inquiry</strong><span>See how a sample message is sorted and drafted. No outside accounts needed.</span></span>
+
+                  <svg viewBox="0 0 24 24" class="icon chevron" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+              </button></div>
             </div>
-
-            <div class="alert-banner warn" id="connectorsSandboxNote" hidden>
-              <strong>Public Sandbox (Read-Only):</strong> GitHub and Gmail connector mutations are disabled here.
-              <button type="button" class="inline-link-btn" id="connCreateWsBtn">Create Private Workspace</button>
-              to connect your own repository, webhook secret, or Gmail inbox.
-            </div>
-
-            <div class="grid-2">
-              <div>
-                <div class="card">
-                  <div class="card-head">
-                    <h2 class="card-title">Inbound &amp; Outbound Connectors</h2>
-                    <span class="badge badge-neutral">Live Status</span>
+            <section id="setup-forms" class="setup-pane" hidden>
+              <div class="page-head"><div><h1 tabindex="-1">Website &amp; forms</h1><p>Choose how visitors will contact you. Their messages go straight to this workspace.</p></div></div>
+              <div class="choice-bar" id="formsTabBar" role="group" aria-label="Form type">
+                <button type="button" class="active" data-forms-tab="widget">Contact button</button>
+                <button type="button" data-forms-tab="html">Full form</button>
+                <button type="button" data-forms-tab="webhook">Google Forms</button>
+              </div>
+              <div class="setup-columns" id="formColumns">
+                <div class="card guide">
+                  <ol class="steps" id="formSteps"></ol>
+                  <div id="sandboxIntakeNotice" class="demo-info" hidden>
+                    <button type="button" class="inline-link-btn" id="sandboxIntakeCreateWsBtn">Create a workspace</button> to get your own code and test submissions.
                   </div>
-                  <div class="card-body">
-                    <div class="connector-row">
-                      <div>
-                        <strong>Forms &amp; Embed Widget</strong>
-                        <div class="connector-desc">Website forms &amp; Shadow DOM contact widget</div>
-                      </div>
-                      <span class="connector-status"><span class="dot dot-green" id="connDotForms"></span><span id="connTextForms">Connected</span></span>
-                    </div>
-                    <div class="connector-row">
-                      <div>
-                        <strong>GitHub Issues</strong>
-                        <div class="connector-desc">Per-workspace HMAC webhook &amp; escalation</div>
-                      </div>
-                      <span class="connector-status"><span class="dot dot-gray" id="connDotGithub"></span><span id="connTextGithub">Unconfigured</span></span>
-                    </div>
-                    <div class="connector-row">
-                      <div>
-                        <strong>Gmail IMAP</strong>
-                        <div class="connector-desc">Read-only SSL inbox polling</div>
-                      </div>
-                      <span class="connector-status"><span class="dot dot-gray" id="connDotGmail"></span><span id="connTextGmail">Unconfigured</span></span>
-                    </div>
-                    <div class="connector-row">
-                      <div>
-                        <strong>Outbound Email (Resend / SMTP)</strong>
-                        <div class="connector-desc">Approval-gated customer replies</div>
-                      </div>
-                      <span class="connector-status"><span class="dot dot-amber" id="connDotEmail"></span><span id="connTextEmail">Dry Run (Safe Mode)</span></span>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="card">
-                  <div class="card-head">
-                    <h2 class="card-title">Forms &amp; Widget Snippets</h2>
-                    <span class="badge badge-neutral">Workspace Scoped</span>
-                  </div>
-                  <div class="card-body">
-                    <div class="seg-tabs" id="formsTabBar" role="tablist" aria-label="Forms integration options">
-                      <button type="button" class="seg-tab active" data-forms-tab="widget">Embed Widget</button>
-                      <button type="button" class="seg-tab" data-forms-tab="html">HTML Form</button>
-                      <button type="button" class="seg-tab" data-forms-tab="webhook">Webhook / Google Forms</button>
-                    </div>
-                    <pre class="code-block-pre" id="widgetEmbedCode"></pre>
+                  <div id="snippetBox">
+                    <pre class="code-block-pre" id="widgetEmbedCode" tabindex="0"></pre>
                     <div class="card-action-row">
-                      <button type="button" class="btn-sm" id="formsCopySnippetBtn">Copy Snippet</button>
-                      <button type="button" class="btn-cta btn-sm" id="formsSendTestBtn">Send Test Form Inquiry</button>
+                      <button type="button" class="btn-cta" id="formsCopySnippetBtn">Copy code</button>
+                      <button type="button" id="formsSendTestBtn">Add sample to inbox</button>
                     </div>
+                    <p class="helper-hint">The sample tests your SiftPane inbox. Submit the published form to check your website connection.</p>
                   </div>
                 </div>
-
-                <div class="card">
-                  <div class="card-head">
-                    <h2 class="card-title">GitHub Issues Connector</h2>
-                    <span class="conn-status-pill" id="ghStatusPill">
-                      <span class="dot dot-gray" id="ghCardDot"></span>
-                      <span id="ghCardStatusText">Unconfigured</span>
-                    </span>
-                  </div>
-                  <div class="card-body">
-                    <form id="githubConnectorForm">
-                      <div class="meta-line">
-                        Last sync: <span class="mono" id="ghLastSyncText">Never</span>
-                      </div>
-                      <div class="alert-banner mt-10 mb-10" id="ghErrorBanner" hidden></div>
-
-                      <div class="field">
-                        <label for="ghWebhookUrlInput">Workspace Webhook URL</label>
-                        <div class="input-with-btn">
-                          <input id="ghWebhookUrlInput" class="mono" readonly />
-                          <button type="button" class="btn-sm" id="ghCopyWebhookBtn">Copy URL</button>
-                        </div>
-                      </div>
-                      <p class="helper-hint mt-10">Quick local test: 1) Check Enable &rarr; 2) Click Generate &rarr; 3) Save &rarr; 4) Send Signed Test Issue. For live GitHub repos, paste this URL &amp; secret into Repo Settings &rarr; Webhooks after deploying.</p>
-
-                      <label class="check-inline mt-12">
-                        <input type="checkbox" id="ghEnabledInput" />
-                        <span>Enable incoming GitHub webhook triage</span>
-                      </label>
-
-                      <div class="field mt-12">
-                        <div class="field-label-row">
-                          <label for="ghSecretInput">Webhook Secret</label>
-                          <span class="field-hint" id="ghSecretHint">Not configured</span>
-                        </div>
-                        <div class="input-with-btn">
-                          <input id="ghSecretInput" type="password" autocomplete="new-password" placeholder="Enter HMAC secret (leave blank to keep saved)" />
-                          <button type="button" class="btn-sm" id="ghGenerateSecretBtn">Generate</button>
-                        </div>
-                        <label class="check-inline mt-10">
-                          <input type="checkbox" id="ghClearSecretInput" />
-                          <span>Clear saved webhook secret</span>
-                        </label>
-                      </div>
-
-                      <div class="field mt-12">
-                        <label for="ghRepoFilterInput">Repository Filter (optional)</label>
-                        <input id="ghRepoFilterInput" class="mono" placeholder="owner/repo (e.g. acme/core-api)" />
-                      </div>
-
-                      <div class="card-action-row mt-14">
-                        <div class="card-action-group">
-                          <button type="submit" class="btn-cta btn-sm" id="ghSaveBtn">Save GitHub Settings</button>
-                          <button type="button" class="btn-sm" id="ghTestBtn">Send Signed Test Issue</button>
-                        </div>
-                        <button type="button" class="btn-outline-danger btn-sm" id="ghResetBtn">Reset</button>
-                      </div>
-                    </form>
-                    <div class="alert-banner mt-12 mb-0" id="ghTestResultBanner" hidden></div>
-                  </div>
+                <div id="widgetExample" class="preview-pane">
+                  <div class="preview-title">Website preview <span id="previewSandboxNotice">Adds a test message</span></div>
+                  <iframe class="widget-preview-frame" id="widgetPreviewFrame" title="Contact button preview"></iframe>
                 </div>
               </div>
+            </section>
+            <section id="setup-gmail" class="setup-pane" hidden>
+              <div class="page-head"><div><h1 tabindex="-1">Gmail</h1><p>Import email for review. Connecting Gmail only gives SiftPane a way to read messages.</p></div><span class="conn-status-pill" id="gmStatusPill">
+                  <span class="dot dot-gray" id="gmCardDot"></span>
+                  <span id="gmCardStatusText">Unconfigured</span>
+              </span></div>
+              <div class="card guide">
+                <ol class="steps">
+                  <li><strong>Get an app password from Google</strong><p>Turn on 2-Step Verification, then <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">create an app password ↗</a> for SiftPane. Use that 16-character code here. Keep your regular Google password private.</p></li>
+                  <li><strong>Connect your inbox</strong><p>Enter your address and code. Enable imports and save. SiftPane reads messages without deleting them or marking them as read.</p></li>
+                  <li><strong>Check the connection</strong><p>Test the saved account, then select Import now. New messages appear in your inbox for review. Set up outgoing email separately to send replies.</p></li>
+                </ol>
+                <fieldset class="setup-fields" data-private>
+                  <form id="gmailConnectorForm" autocomplete="off">
+                    <div class="meta-line">
+                      Last import <span class="mono" id="gmLastSyncText">Never</span>
+                    </div>
+                    <div class="alert-banner mt-10 mb-10" id="gmErrorBanner" hidden></div>
+                    <div class="field mt-12">
+                      <label for="gmUserInput">Gmail address</label>
+                      <input id="gmUserInput" name="siftpane_gm_address" type="email" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="you@gmail.com" />
+                    </div>
 
-              <div>
-                <div class="card">
-                  <div class="card-head">
-                    <h2 class="card-title">Live Preview</h2>
-                    <span class="card-meta-mono" id="widgetPreviewPathLabel">/widget/demo</span>
-                  </div>
-                  <div class="card-body">
-                    <iframe class="widget-preview-frame" src="/widget/demo" title="SiftPane Widget Preview"></iframe>
-                  </div>
-                </div>
-
-                <div class="card">
-                  <div class="card-head">
-                    <h2 class="card-title">Gmail IMAP Connector</h2>
-                    <span class="conn-status-pill" id="gmStatusPill">
-                      <span class="dot dot-gray" id="gmCardDot"></span>
-                      <span id="gmCardStatusText">Unconfigured</span>
-                    </span>
-                  </div>
-                  <div class="card-body">
-                    <form id="gmailConnectorForm">
-                      <div class="meta-line">
-                        Last sync: <span class="mono" id="gmLastSyncText">Never</span>
+                    <div class="field mt-12">
+                      <div class="field-label-row">
+                        <label for="gmAppPasswordInput">Google app password</label>
+                        <span class="field-hint" id="gmPasswordHint">Not configured</span>
                       </div>
-                      <div class="alert-banner mt-10 mb-10" id="gmErrorBanner" hidden></div>
-
-                      <label class="check-inline">
-                        <input type="checkbox" id="gmEnabledInput" />
-                        <span>Enable Gmail IMAP polling</span>
-                      </label>
-
-                      <div class="field mt-12">
-                        <label for="gmUserInput">Gmail Address</label>
-                        <input id="gmUserInput" type="email" autocomplete="username" placeholder="you@gmail.com" />
-                      </div>
-
-                      <div class="field mt-12">
-                        <div class="field-label-row">
-                          <label for="gmAppPasswordInput">Google App Password (16 characters)</label>
-                          <span class="field-hint" id="gmPasswordHint">Not configured</span>
-                        </div>
-                        <input id="gmAppPasswordInput" type="password" autocomplete="new-password" placeholder="xxxx xxxx xxxx xxxx (leave blank to keep saved)" />
-                        <label class="check-inline mt-10">
-                          <input type="checkbox" id="gmClearPasswordInput" />
-                          <span>Clear saved App Password</span>
-                        </label>
-                        <p class="helper-hint mt-10">Read-only sync (never deletes or marks emails read). Requires Google 2-Step Verification and a 16-character App Password from myaccount.google.com/apppasswords.</p>
-                      </div>
-
+                      <input id="gmAppPasswordInput" name="siftpane_gm_app_pw" type="password" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="xxxx xxxx xxxx xxxx" />
+                    </div>
+                    <label class="check-inline">
+                      <input type="checkbox" id="gmEnabledInput" />
+                      <span>Enable Gmail imports</span>
+                    </label>
+                    <label class="check-inline mt-12">
+                      <input type="checkbox" id="gmUnreadOnlyInput" checked />
+                      <span>Only import unread messages</span>
+                    </label>
+                    <details class="advanced">
+                      <summary>Mailbox options</summary>
+                      <p>Use the defaults for Gmail. The limit controls how many messages are read per import.</p>
                       <div class="grid-2 grid-2-tight mt-12">
                         <div class="field">
                           <label for="gmImapHostInput">IMAP Host</label>
@@ -461,87 +397,177 @@
                           <input id="gmFolderInput" class="mono" value="INBOX" placeholder="INBOX" />
                         </div>
                         <div class="field">
-                          <label for="gmLimitInput">Fetch Limit</label>
+                          <label for="gmLimitInput">Messages per import</label>
                           <input id="gmLimitInput" type="number" min="1" max="50" value="10" />
                         </div>
                       </div>
-
-                      <label class="check-inline mt-12">
-                        <input type="checkbox" id="gmUnreadOnlyInput" checked />
-                        <span>Unread only (fetch only UNSEEN messages)</span>
+                      <label class="check-inline mt-10">
+                        <input type="checkbox" id="gmClearPasswordInput" />
+                        <span>Clear saved App Password</span>
                       </label>
-
-                      <div class="card-action-row mt-14">
-                        <div class="card-action-group">
-                          <button type="submit" class="btn-cta btn-sm" id="gmSaveBtn">Save Gmail Settings</button>
-                          <button type="button" class="btn-sm" id="gmTestBtn">Test Connection</button>
-                          <button type="button" class="btn-sm" id="gmSyncBtn">Sync Now</button>
-                        </div>
-                        <button type="button" class="btn-outline-danger btn-sm" id="gmResetBtn">Reset</button>
+                    </details>
+                    <div class="card-action-row mt-14">
+                      <div class="card-action-group">
+                        <button type="submit" class="btn-cta btn-sm" id="gmSaveBtn">Save Gmail</button>
+                        <button type="button" class="btn-sm" id="gmTestBtn">Test connection</button>
+                        <button type="button" class="btn-sm" id="gmSyncBtn">Import now</button>
                       </div>
-                    </form>
-                    <div class="alert-banner mt-12 mb-0" id="gmTestResultBanner" hidden></div>
-                  </div>
-                </div>
-
-                <div class="card">
-                  <div class="card-head">
-                    <h2 class="card-title">Webhook Simulator</h2>
-                    <button type="button" class="btn-sm" id="duplicateLastBtn" disabled>Re-send Last</button>
-                  </div>
-                  <div class="card-body">
-                    <div class="filter-pills sim-presets-bar">
-                      <button type="button" class="filter-pill" data-preset="project">Sales Lead</button>
-                      <button type="button" class="filter-pill" data-preset="bug">Urgent Bug</button>
-                      <button type="button" class="filter-pill" data-preset="partnership">Partnership</button>
-                      <button type="button" class="filter-pill" data-preset="spam">Spam</button>
-                      <button type="button" class="filter-pill" data-preset="github">GitHub Issue</button>
-                      <button type="button" class="filter-pill" data-preset="email">Inbound Email</button>
+                      <button type="button" class="btn-outline-danger btn-sm" id="gmResetBtn">Disconnect</button>
                     </div>
-                    <form id="simForm">
-                      <div class="grid-2 grid-2-tight">
-                        <div class="field">
-                          <label for="fEndpoint">Endpoint</label>
-                          <select id="fEndpoint">
-                            <option value="/webhooks/intake">/webhooks/intake</option>
-                            <option value="/webhooks/github">/webhooks/github</option>
-                            <option value="/webhooks/email">/webhooks/email</option>
-                          </select>
-                        </div>
-                        <div class="field">
-                          <label for="fSenderEmail">Sender Email</label>
-                          <input id="fSenderEmail" placeholder="maya@veridianlabs.ai" />
-                        </div>
-                        <div class="field">
-                          <label for="fSenderName">Sender Name</label>
-                          <input id="fSenderName" placeholder="Maya Lin" />
-                        </div>
-                        <div class="field">
-                          <label for="fExternalId">External ID</label>
-                          <input id="fExternalId" placeholder="lead_1001" />
-                        </div>
+                  </form>
+                  <div class="alert-banner mt-12 mb-0" id="gmTestResultBanner" hidden></div>
+                </fieldset>
+              </div>
+            </section>
+            <section id="setup-github" class="setup-pane" hidden>
+              <div class="page-head"><div><h1 tabindex="-1">GitHub</h1><p>Send issues and comments to your inbox as they happen.</p></div><span class="conn-status-pill" id="ghStatusPill">
+                  <span class="dot dot-gray" id="ghCardDot"></span>
+                  <span id="ghCardStatusText">Unconfigured</span>
+              </span></div>
+              <div class="card guide">
+                <ol class="steps">
+                  <li><strong>Set up a shared secret</strong><p>Enable imports below. Generate a secret and copy it before saving. GitHub uses it to prove each update came from your repository.</p></li>
+                  <li><strong>Connect your repository</strong><p>In GitHub, open the repository’s Settings → Webhooks → Add webhook. Paste the URL and secret, select <code>application/json</code> and choose Issues and Issue comments.</p></li>
+                  <li><strong>Check a real delivery</strong><p>Create a test issue in GitHub and check your inbox. The sample button below only checks how SiftPane handles an issue.</p></li>
+                </ol>
+                <fieldset class="setup-fields" data-private>
+                  <form id="githubConnectorForm" autocomplete="off">
+                    <div class="meta-line">
+                      Last update <span class="mono" id="ghLastSyncText">Never</span>
+                    </div>
+                    <div class="alert-banner mt-10 mb-10" id="ghErrorBanner" hidden></div>
+
+                    <div class="field">
+                      <label for="ghWebhookUrlInput">Webhook URL</label>
+                      <div class="input-with-btn">
+                        <input id="ghWebhookUrlInput" class="mono" readonly />
+                        <button type="button" class="btn-sm" id="ghCopyWebhookBtn">Copy URL</button>
                       </div>
-                      <div class="field mt-10">
-                        <label for="fSubject">Subject</label>
-                        <input id="fSubject" placeholder="FastAPI Onboarding MVP" />
+                    </div>
+                    <label class="check-inline mt-12">
+                      <input type="checkbox" id="ghEnabledInput" />
+                      <span>Import GitHub updates</span>
+                    </label>
+
+                    <div class="field mt-12">
+                      <div class="field-label-row">
+                        <label for="ghSecretInput">Shared secret</label>
+                        <span class="field-hint" id="ghSecretHint">Not configured</span>
                       </div>
-                      <div class="field mt-10">
-                        <label for="fBody">Message Body</label>
-                        <textarea id="fBody" rows="3" required></textarea>
+                      <div class="input-with-btn">
+                        <input id="ghSecretInput" name="siftpane_gh_webhook_secret" type="password" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Leave blank to keep the current secret" />
+                        <button type="button" class="btn-sm" id="ghGenerateSecretBtn">Generate</button>
+                        <button type="button" class="btn-sm" id="copyGhSecret">Copy</button>
                       </div>
-                      <input type="hidden" id="fSource" value="website_form" />
-                      <div class="form-footer-row">
-                        <div class="check-group">
-                          <label class="check-inline"><input type="checkbox" id="fSyncMode" /> <span class="mono">sync=true</span></label>
-                          <label class="check-inline"><input type="checkbox" id="fForceReprocess" /> <span class="mono">force_reprocess=true</span></label>
-                        </div>
-                        <button type="submit" class="btn-cta" id="simSubmitBtn">Send Webhook Event</button>
+                      <label class="check-inline mt-10">
+                        <input type="checkbox" id="ghClearSecretInput" />
+                        <span>Clear saved webhook secret</span>
+                      </label>
+                    </div>
+
+                    <div class="field mt-12">
+                      <label for="ghRepoFilterInput">Only accept one repository (optional)</label>
+                      <input id="ghRepoFilterInput" class="mono" placeholder="owner/repo (e.g. acme/core-api)" />
+                    </div>
+
+                    <div class="card-action-row mt-14">
+                      <div class="card-action-group">
+                        <button type="submit" class="btn-cta btn-sm" id="ghSaveBtn">Save GitHub</button>
+                        <button type="button" class="btn-sm" id="ghTestBtn">Add sample issue</button>
                       </div>
-                    </form>
-                  </div>
+                      <button type="button" class="btn-outline-danger btn-sm" id="ghResetBtn">Disconnect</button>
+                    </div>
+                  </form>
+                  <div class="alert-banner mt-12 mb-0" id="ghTestResultBanner" hidden></div>
+                </fieldset>
+              </div>
+            </section>
+            <section id="setup-sender" class="setup-pane" hidden>
+              <div class="page-head"><div><h1 tabindex="-1">Outgoing email</h1><p>Connect a Resend account to deliver replies after you approve them.</p></div></div>
+              <div class="card guide">
+                <ol class="steps"><li><strong>Verify your sending address</strong><p>Use an address on a domain you’ve verified in Resend. Create a sending key in Resend and enter it below.</p></li>
+                  <li><strong>Choose when to go live</strong><p>Enable live email and save. Check the recipient and the Live label before approving a reply. Simulated actions never send email.</p></li></ol>
+                <p id="senderHost" class="demo-info">The server owner manages the default sender.</p>
+                <div id="senderCard" hidden>
+                  <form id="senderForm" class="setup-fields">
+                    <p id="senderStatus"></p>
+                    <div class="field mt-12">
+                      <label for="senderEmail">Verified sender address</label>
+                      <input id="senderEmail" type="email" required>
+                    </div>
+                    <div class="field mt-12">
+                      <label for="senderKey">Resend API key</label>
+                      <input id="senderKey" type="password" autocomplete="new-password" required>
+                    </div>
+                    <label class="check-inline mt-12"><input type="checkbox" id="senderEnabled"> Enable live email after approval</label>
+                    <div class="queue-form">
+                      <button type="submit" class="btn-cta">Save sender</button>
+                      <button type="button" id="disconnectSender">Disconnect</button>
+                    </div>
+                  </form>
                 </div>
               </div>
-            </div>
+            </section>
+            <section id="setup-samples" class="setup-pane" hidden>
+              <div class="page-head"><div><h1 tabindex="-1">Test an inquiry</h1><p>Use fictional details. SiftPane will prepare a draft using this workspace’s settings. Approving a sample won’t send a reply.</p></div></div>
+              <div class="card guide">
+                <div class="card-action-row"><strong>Choose an example</strong><button type="button" class="btn-sm" id="duplicateLastBtn" disabled>Repeat last test</button></div>
+                <div class="filter-pills sim-presets-bar">
+                  <button type="button" class="filter-pill" data-preset="project">Sales inquiry</button>
+                  <button type="button" class="filter-pill" data-preset="bug">Urgent problem</button>
+                  <button type="button" class="filter-pill" data-preset="partnership">Partnership</button>
+                  <button type="button" class="filter-pill" data-preset="spam">Spam</button>
+                  <button type="button" class="filter-pill" data-preset="github">GitHub issue</button>
+                  <button type="button" class="filter-pill" data-preset="email">Email</button>
+                </div>
+                <div id="sampleExample" class="sample-content" hidden><strong id="sampleSubject"></strong><p id="sampleBody"></p></div>
+                <div class="demo-info" id="simSandboxNotice" hidden><button type="button" class="inline-link-btn" id="simCreateWsBtn">Create a private workspace</button> to try these examples in your own inbox.</div>
+                <fieldset class="setup-fields" data-private>
+                  <form id="simForm" autocomplete="off">
+                    <div class="grid-2 grid-2-tight">
+                      <div class="field">
+                        <label for="fEndpoint">Source</label>
+                        <select id="fEndpoint">
+                          <option value="/webhooks/intake">Website form</option>
+                          <option value="/webhooks/github">GitHub issue</option>
+                          <option value="/webhooks/email">Inbound email</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="fSenderEmail">Sender email</label>
+                        <input id="fSenderEmail" placeholder="maya@veridianlabs.ai" />
+                      </div>
+                      <div class="field">
+                        <label for="fSenderName">Sender name</label>
+                        <input id="fSenderName" placeholder="Maya Lin" />
+                      </div>
+                      <div class="field">
+                        <label for="fExternalId">Message ID</label>
+                        <input id="fExternalId" placeholder="lead_1001" />
+                      </div>
+                    </div>
+                    <div class="field mt-10">
+                      <label for="fSubject">Subject</label>
+                      <input id="fSubject" placeholder="How can we help?" />
+                    </div>
+                    <div class="field mt-10">
+                      <label for="fBody">Message</label>
+                      <textarea id="fBody" rows="3" required></textarea>
+                    </div>
+                    <input type="hidden" id="fSource" value="website_form" />
+                    <details class="advanced"><summary>Test options</summary>
+                      <p>Repeat the last test to check duplicate handling. Reprocessing runs the same message again.</p>
+                      <div class="check-group">
+                        <label class="check-inline"><input type="checkbox" id="fSyncMode" /> <span >Wait for the result</span></label>
+                        <label class="check-inline"><input type="checkbox" id="fForceReprocess" /> <span >Reprocess duplicates</span></label>
+                      </div>
+                    </details>
+                    <button type="submit" class="btn-cta" id="simSubmitBtn">Add to inbox</button>
+                  </form>
+                </fieldset>
+              </div>
+            </section>
+            <p class="demo-info" id="setupPrivate" hidden>Ready to connect? <button type="button" class="inline-link-btn" data-create>Start a private workspace</button></p>
           </div>
         </section>
 
@@ -549,39 +575,31 @@
         <section class="page-scroll" id="viewAnalytics" hidden>
           <div class="page-wrap">
             <div class="page-head">
-              <div>
-                <h1>Analytics &amp; Evals</h1>
-                <p>Live pipeline throughput, approval rates, latency, USD telemetry, and golden dataset evaluation.</p>
-              </div>
-              <div class="composer-actions">
-                <button type="button" id="analyticsRetryFailedBtn">Retry Failed</button>
-                <button type="button" class="btn-cta" id="analyticsRunEvalBtn">Run Eval Benchmark</button>
-              </div>
+              <div><h1>Analytics</h1><p id="analyticsScope">All messages in this workspace, from the first inquiry to today.</p></div>
+              <button type="button" id="analyticsRetryFailedBtn" hidden>Retry failed messages</button>
             </div>
-
             <div class="kpi-grid" id="analyticsKpiGrid"></div>
-
-            <div class="grid-2">
-              <div class="card">
-                <div class="card-head">
-                  <h2 class="card-title">Volume by Intent</h2>
-                  <span class="card-meta-mono">Live SQLite</span>
-                </div>
-                <div class="card-body">
-                  <div class="chart-wrap" id="intentSvgChart"></div>
-                </div>
+            <div class="report-pair">
+              <div class="card report-card">
+                <h2>Message topics</h2><p>What people are writing about.</p>
+                <div id="intentSvgChart"></div>
               </div>
-
-              <div class="card">
-                <div class="card-head">
-                  <h2 class="card-title">Pipeline Status Distribution</h2>
-                  <span class="card-meta-mono">Real-time</span>
-                </div>
-                <div class="card-body">
-                  <div class="chart-wrap" id="statusSvgChart"></div>
-                </div>
+              <div class="card report-card">
+                <h2>Review progress</h2><p>Where each message stands now.</p>
+                <div id="statusSvgChart"></div>
               </div>
             </div>
+            <div class="card report-card" id="qualityCard">
+              <div class="card-action-row">
+                <h2>Drafting quality check</h2>
+                <button type="button" id="analyticsRunEvalBtn">Run sample check</button>
+              </div>
+              <p>Checks the built-in rules against a fixed set of example messages. It uses no customer data or paid AI calls. The results describe this check only.</p>
+              <div id="qualityResult" aria-live="polite"></div>
+            </div>
+            <details class="card report-card advanced"><summary>Delivery, processing time and costs</summary>
+              <dl id="reportDetails"></dl>
+            </details>
           </div>
         </section>
 
@@ -589,78 +607,112 @@
         <section class="page-scroll" id="viewSettings" hidden>
           <div class="page-wrap page-wrap-narrow">
             <div class="page-head">
-              <div>
-                <h1>Settings (BYOK)</h1>
-                <p>Configure your LLM provider and API key at runtime. Stored keys remain masked and are never echoed back.</p>
-              </div>
-              <span class="badge badge-neutral mono" id="settingsMaskBadge">Not configured</span>
+              <div><h1>Settings</h1><p>Choose how SiftPane prepares replies and who can review them.</p></div>
             </div>
-
             <div class="card">
               <div class="card-head">
-                <h2 class="card-title">Runtime LLM Configuration</h2>
-                <span class="card-meta-mono" id="settingsActiveProvider">deterministic_fallback</span>
+                <h2 class="card-title">Drafting method</h2>
+                <span class="source-state" id="settingsActiveProvider"></span>
               </div>
               <div class="card-body">
-                <form id="settingsForm">
-                  <div class="grid-2 grid-2-md">
+                <form id="settingsForm" autocomplete="off">
+                  <p class="demo-info" id="settingsDemo" hidden>Preview your options here. <button type="button" class="inline-link-btn" data-create>Create a private workspace</button> before entering a key.</p>
+                  <div class="choice-bar" role="group" aria-label="Drafting method" id="draftMode">
+                    <button type="button" data-mode="local">Built-in rules</button>
+                    <button type="button" data-mode="external">Use my AI provider</button>
+                  </div>
+                  <div id="localHelp" class="method-copy">
+                    <strong>Start without an API key</strong>
+                    <p>Rules sort inquiries and suggest replies using message details and matching documents. No text goes to an AI service and there are no model fees.</p>
+                  </div>
+                  <div id="externalFields" hidden>
+                    <p class="method-copy">An API key lets SiftPane use your AI account. Your provider receives message details and relevant context, and may charge for usage. You still approve every reply.</p>
                     <div class="field">
-                      <label for="sProvider">Provider</label>
-                      <select id="sProvider">
-                        <option value="fallback">fallback (Deterministic Rule-Based)</option>
-                        <option value="openai_compatible">openai_compatible (OpenAI / Ollama / Groq)</option>
-                        <option value="anthropic">anthropic (Claude)</option>
-                        <option value="gemini">gemini (Google Gemini)</option>
-                        <option value="auto">auto</option>
+                      <label for="sPreset">1. Choose your provider</label>
+                      <select id="sPreset">
+                        <option value="openai">OpenAI</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="anthropic">Anthropic</option>
+                        <option value="groq">Groq</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="cerebras">Cerebras</option>
+                        <option value="gemini_compat">Gemini via OpenAI format</option>
+                        <option value="anthropic_compat">Anthropic via OpenAI format</option>
+                        <option value="custom">Custom server</option>
+                        <option value="auto">Automatic selection</option>
                       </select>
+                      <small class="helper-hint" id="providerHelp"></small>
                     </div>
-                    <div class="field">
-                      <label for="sModel">Model</label>
-                      <input id="sModel" placeholder="gpt-4o-mini or qwen3:4b" />
+                    <div class="field mt-12">
+                      <label for="sApiKey">2. Enter your provider’s API key</label>
+                      <div class="input-with-btn">
+                        <input id="sApiKey" name="siftpane_byok_api_key" type="password" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Paste API key..." />
+                        <button type="button" id="toggleKeyVisBtn">Show</button>
+                      </div>
                     </div>
-                    <div class="field">
-                      <label for="sBaseUrl">Base URL</label>
-                      <input id="sBaseUrl" placeholder="http://localhost:11434/v1" />
+                    <p id="keyHint" class="helper-hint"></p>
+                    <div class="field mt-12">
+                      <label for="sModel">3. Check the model name</label>
+                      <input id="sModel" placeholder="Model name from your provider" />
+                      <small class="helper-hint">Use a model available on your account. Test the connection with a sample inquiry before saving.</small>
                     </div>
-                    <div class="field">
-                      <label for="sTimeout">Timeout (seconds)</label>
-                      <input id="sTimeout" type="number" min="1" max="300" step="1" value="20" />
-                    </div>
+                    <details id="modelAdvanced" class="advanced">
+                      <summary>Advanced options</summary>
+                      <div class="grid-2">
+                        <div class="field"><label for="sProvider">Request format</label>
+                          <select id="sProvider">
+                            <option value="fallback" hidden>Built-in rules</option>
+                            <option value="openai_compatible">OpenAI compatible</option>
+                            <option value="anthropic">Anthropic</option>
+                            <option value="gemini">Gemini</option>
+                            <option value="auto">Automatic</option>
+                          </select>
+                        </div>
+                        <div class="field">
+                          <label for="sBaseUrl">API server address</label>
+                          <input id="sBaseUrl" placeholder="https://api.openai.com/v1" />
+                        </div>
+                        <div class="field">
+                          <label for="sTimeout">Time limit in seconds</label>
+                          <input id="sTimeout" type="number" min="1" max="300" step="1" value="20" />
+                        </div>
+                        <div class="field mt-12">
+                          <label for="sReasoningEffort">Reasoning effort</label>
+                          <select id="sReasoningEffort">
+                            <option value="" selected>Provider default</option>
+                            <option value="low">low</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                            <option value="none">none (local qwen3/Ollama only)</option>
+                          </select>
+                        </div>
+                      </div>
+                      <p class="helper-hint">Only change the server address if you trust it with your key. Reasoning effort applies to compatible models.</p>
+                    </details>
                   </div>
-
-                  <div class="field mt-12">
-                    <label for="sApiKey">API Key (leave blank to preserve stored key)</label>
-                    <div class="input-with-btn">
-                      <input id="sApiKey" type="password" autocomplete="off" placeholder="Paste API key..." />
-                      <button type="button" id="toggleKeyVisBtn">Show</button>
-                    </div>
+                  <div class="key-state">
+                    <span id="settingsMaskBadge">No key saved</span>
+                    <label class="check-inline" id="removeKeyOption" hidden><input type="checkbox" id="sClearKey">Remove saved key</label>
                   </div>
-
-                  <div class="field mt-12">
-                    <label for="sReasoningEffort">Reasoning Effort (Optional)</label>
-                    <select id="sReasoningEffort">
-                      <option value="">Default (auto)</option>
-                      <option value="none">none (recommended for local qwen3)</option>
-                      <option value="low">low</option>
-                      <option value="medium">medium</option>
-                      <option value="high">high</option>
-                    </select>
-                  </div>
-
-                  <div class="form-footer-row mt-16">
-                    <label class="check-inline">
-                      <input type="checkbox" id="sClearKey" />
-                      <span>Clear stored API key</span>
-                    </label>
+                  <div class="form-footer-row">
+                    <p id="modeFootnote" class="helper-hint">Changes apply to future messages.</p>
                     <div class="composer-actions">
-                      <button type="button" id="testConnectionBtn">Test Connection</button>
-                      <button type="submit" class="btn-cta" id="saveSettingsBtn">Save Settings</button>
+                      <button type="button" id="testConnectionBtn">Test connection</button>
+                      <button type="submit" class="btn-cta" id="saveSettingsBtn">Save changes</button>
                     </div>
                   </div>
                 </form>
-
-                <div class="alert-banner mt-14 mb-0" id="settingsTestBanner" hidden></div>
+                <div class="alert-banner mt-14 mb-0" id="settingsTestBanner" role="status" hidden></div>
               </div>
+            </div>
+            <div class="card" id="teamCard" hidden>
+              <h2>Reviewers</h2>
+              <p>Give each teammate a separate reviewer key. They can read, assign and approve messages. Share the workspace ID and their key privately. They enter both under Switch workspace.</p>
+              <form class="queue-form" id="inviteForm">
+                <label>Reviewer name <input id="reviewerName" maxlength="48" required></label>
+                <button>Create key</button>
+              </form>
+              <output id="reviewerKey"></output><div class="queue-form" id="memberList"></div>
             </div>
           </div>
         </section>
@@ -677,12 +729,13 @@
       </div>
       <form class="modal-body" id="rejectForm">
         <div class="field">
-          <label for="rejectReasonInput">Rejection Reason (saved as negative feedback example)</label>
-          <input id="rejectReasonInput" placeholder="Out of scope / invalid budget / duplicate..." required />
+          <label for="rejectReasonInput">Why are you rejecting this draft?</label>
+          <input id="rejectReasonInput" placeholder="For example, the customer already received a reply" required />
+          <p class="helper-hint">Your reason helps prepare future drafts. Nothing is sent to the customer.</p>
         </div>
         <div class="composer-actions actions-end">
           <button type="button" id="rejectCancelBtn2">Cancel</button>
-          <button type="submit" class="btn-outline-danger">Confirm Reject</button>
+          <button type="submit" class="btn-outline-danger">Reject draft</button>
         </div>
       </form>
     </div>
@@ -692,23 +745,21 @@
   <div class="modal-backdrop" id="kbNewModal" hidden>
     <div class="modal-card" role="dialog" aria-label="New KB Document">
       <div class="modal-head">
-        <h3>New Knowledge Base Document</h3>
+        <h3>New Knowledge base Document</h3>
         <button type="button" class="btn-sm" id="kbNewCancelBtn">Esc</button>
       </div>
       <form class="modal-body" id="kbNewForm">
         <div class="field">
-          <label for="kbNewFilename">Filename (e.g. enterprise_faq.md)</label>
-          <input id="kbNewFilename" placeholder="enterprise_faq.md" required />
+          <label for="kbNewFilename">Document title</label>
+          <input id="kbNewFilename" placeholder="Shipping and returns" required />
         </div>
         <div class="field">
-          <label for="kbNewContent">Markdown Content</label>
-          <textarea id="kbNewContent" rows="5" required># Policy Overview
-
-Add pricing, SLA, or onboarding guidelines here.</textarea>
+          <label for="kbNewContent">What should SiftPane know?</label>
+          <textarea id="kbNewContent" rows="6" required placeholder="Write an answer or policy. You can use # for a heading."></textarea>
         </div>
         <div class="composer-actions actions-end">
           <button type="button" id="kbNewCancelBtn2">Cancel</button>
-          <button type="submit" class="btn-cta">Create &amp; Reindex</button>
+          <button type="submit" class="btn-cta">Create document</button>
         </div>
       </form>
     </div>
@@ -722,10 +773,11 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
         <button type="button" class="btn-sm" id="createWsCloseBtn">Esc</button>
       </div>
       <div class="modal-body">
-        <form id="createWsForm">
+        <form id="createWsForm" autocomplete="off">
+          <p>Get your own inbox for tests and real inquiries. Only people with workspace access can read it. Save your ID and key to open it on another device.</p>
           <div class="field">
             <label for="createWsNameInput">Workspace Name</label>
-            <input id="createWsNameInput" placeholder="Acme Revenue Ops" maxlength="120" required />
+            <input id="createWsNameInput" name="siftpane_new_ws_name" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Harbor Studio" maxlength="120" required />
           </div>
           <div class="composer-actions actions-end mt-10">
             <button type="button" id="createWsSwitchOpenBtn">Have a key? Switch</button>
@@ -745,14 +797,14 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
             </div>
           </div>
           <div class="field">
-            <label>Workspace API Key</label>
+            <label>Workspace access key</label>
             <div class="inline-copy-row">
               <input id="createdWsKeyVal" class="mono" readonly />
               <button type="button" class="btn-sm" id="copyCreatedWsKeyBtn">Copy</button>
             </div>
           </div>
           <div class="composer-actions actions-end mt-10">
-            <button type="button" class="btn-cta" id="enterCreatedWsBtn">Switch to Workspace</button>
+            <button type="button" class="btn-cta" id="enterCreatedWsBtn">I’ve saved my key. Open workspace</button>
           </div>
         </div>
       </div>
@@ -767,17 +819,19 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
         <button type="button" class="btn-sm" id="switchWsCloseBtn">Esc</button>
       </div>
       <div class="modal-body">
-        <form id="switchWsForm">
+        <form id="switchWsForm" autocomplete="off">
+          <button type="button" id="startWorkspace" class="inline-link-btn">Create a private workspace</button>
+          <p>Use your workspace ID and access key. This browser remembers them until you switch workspaces or return to the demo.</p>
           <div class="field">
             <label for="switchWsIdInput">Workspace ID</label>
-            <input id="switchWsIdInput" class="mono" placeholder="ws_..." required />
+            <input id="switchWsIdInput" name="siftpane_tenant_ref" type="text" class="mono" placeholder="ws_..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
           </div>
           <div class="field">
-            <label for="switchWsKeyInput">Workspace API Key</label>
-            <input id="switchWsKeyInput" type="password" class="mono" placeholder="sp_live_..." required />
+            <label for="switchWsKeyInput">Workspace access key</label>
+            <input id="switchWsKeyInput" name="siftpane_tenant_token" type="password" class="mono" placeholder="sp_live_..." autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" readonly required />
           </div>
           <div class="composer-actions actions-between mt-10">
-            <button type="button" id="switchToSandboxBtn">Return to Public Sandbox</button>
+            <button type="button" id="switchToSandboxBtn">Return to demo</button>
             <button type="submit" class="btn-cta">Connect Workspace</button>
           </div>
         </form>
@@ -796,7 +850,7 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
         <div class="shortcut-row"><span>Focus global search</span><span><kbd class="shortcut-search-kbd">Ctrl+K</kbd> or <kbd>/</kbd></span></div>
         <div class="shortcut-row"><span>Next / previous message</span><span><kbd>J</kbd> / <kbd>K</kbd></span></div>
         <div class="shortcut-row"><span>Focus reply composer</span><kbd>E</kbd></div>
-        <div class="shortcut-row"><span>Approve &amp; dispatch</span><kbd class="shortcut-approve-kbd">Ctrl+Enter</kbd></div>
+        <div class="shortcut-row"><span>Approve selected actions</span><kbd class="shortcut-approve-kbd">Ctrl+Enter</kbd></div>
         <div class="shortcut-row"><span>Reject inquiry</span><kbd>R</kbd></div>
         <div class="shortcut-row"><span>Sync Gmail inbox</span><kbd>Shift+S</kbd></div>
         <div class="shortcut-row"><span>Close / clear focus</span><kbd>Esc</kbd></div>
@@ -805,6 +859,7 @@ Add pricing, SLA, or onboarding guidelines here.</textarea>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/ui/review.js"></script>
   <script src="/ui/app.js"></script>
 </body>
 </html>

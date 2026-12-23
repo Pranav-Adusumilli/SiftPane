@@ -7,6 +7,8 @@ import hashlib
 import imaplib
 import ipaddress
 import logging
+import secrets
+from datetime import timedelta
 import re
 from email.header import decode_header
 from email.message import Message
@@ -15,7 +17,7 @@ from typing import Any, Callable
 
 from app.adapters import _html_to_plain, strip_quoted_reply_chains
 from app.config import Settings
-from app.models import GmailSyncSummary, GmailTestResponse, IntakeEventRequest
+from app.models import GmailSyncSummary, GmailTestResponse, IntakeEventRequest, utc_now, to_utc_iso
 from app.pipeline import TriagePipeline
 
 logger = logging.getLogger("triagepulse.gmail_poller")
@@ -206,6 +208,9 @@ def parse_raw_email_bytes(raw_bytes: bytes, folder: str = "INBOX") -> IntakeEven
     }
     if msg_id:
         metadata["message_id"] = msg_id[:200]
+    references = str(msg.get("References") or msg.get("In-Reply-To") or msg_id).split()
+    if references:
+        metadata["thread_id"] = references[0][:200]
     date_header = str(msg.get("Date") or "").strip()
     if date_header:
         metadata["date"] = date_header[:120]
@@ -459,13 +464,32 @@ class GmailImapPoller:
         limit: int | None = None,
         async_mode: bool | None = None,
     ) -> GmailSyncSummary:
-        """
-        Connect via SSL in read-only mode, fetch up to `limit` latest messages,
-        and ingest each idempotently into TriagePipeline.
-        """
-        effective_limit = max(1, int(limit if limit is not None else self.default_limit))
+        """Lease the mailbox across scheduled and manual polls."""
+        token = secrets.token_hex(16)
+        now = utc_now()
+        repo = self.pipeline.repo
+        with repo.transaction() as run:
+            locked = run("""INSERT INTO sync_locks(workspace_id,token,expires) VALUES (?,?,?)
+                         ON CONFLICT(workspace_id) DO UPDATE SET token=excluded.token,expires=excluded.expires
+                         WHERE sync_locks.expires <= ?""",
+                         (self.workspace_id,token,to_utc_iso(now+timedelta(minutes=5)),to_utc_iso(now)))
+            if not locked.rowcount:
+                raise GmailSyncError("A mailbox sync is already running")
+        try:
+            return self._sync_batch(limit, async_mode, token)
+        finally:
+            with repo.transaction() as run:
+                run("DELETE FROM sync_locks WHERE workspace_id=? AND token=?", (self.workspace_id,token))
+
+    def _sync_batch(self, limit, async_mode, token):
+        effective_limit = min(100, max(1, int(limit if limit is not None else self.default_limit)))
         use_async = self.async_mode if async_mode is None else async_mode
-        client, _host, _port, _mailbox = self._connect_and_login_readonly()
+        client, host, port, folder = self._connect_and_login_readonly()
+        mailbox = hashlib.sha256(repr((host,port,self.user.lower(),folder,self.unread_only)).encode()).hexdigest()
+        use_uid = callable(getattr(client, "uid", None))
+        repo = self.pipeline.repo
+        cursor = 0
+        retry = []
 
         fetched = 0
         queued_or_triaged = 0
@@ -475,7 +499,23 @@ class GmailImapPoller:
         try:
             try:
                 criteria = "UNSEEN" if self.unread_only else "ALL"
-                search_status, search_data = client.search(None, criteria)
+                if use_uid:
+                    value = client.response("UIDVALIDITY")[1][0]
+                    if not value or not int(value):
+                        raise GmailSyncError("IMAP server returned no UIDVALIDITY")
+                    validity = str(int(value))
+                    key = (self.workspace_id, mailbox, validity)
+                    with repo.transaction(write=False) as run:
+                        saved = run("""SELECT last_uid FROM mailbox_progress
+                                       WHERE workspace_id=? AND mailbox=? AND validity=?""", key).fetchone()
+                        cursor = saved["last_uid"] if saved else 0
+                        retry = [row["uid"] for row in run("""SELECT uid FROM mailbox_failures
+                                 WHERE workspace_id=? AND mailbox=? AND validity=? ORDER BY uid LIMIT ?""",
+                                 (*key,max(1,effective_limit//2))).fetchall()]
+                    search_status, search_data = client.uid("SEARCH", None, criteria, "UID", f"{cursor+1}:*")
+                else:
+                    # Sequence-only transports cannot safely persist sequence numbers.
+                    search_status, search_data = client.search(None, criteria)
                 if str(search_status).upper() != "OK":
                     raise GmailSyncError(
                         redact_secret(
@@ -491,6 +531,11 @@ class GmailImapPoller:
                 ) from exc
 
             id_tokens = self._parse_id_tokens(search_data)
+            if use_uid:
+                new_ids = sorted({int(x) for x in id_tokens if int(x) > cursor})
+                # Even a batch of one must advance past a permanently broken UID.
+                pending = new_ids + retry if effective_limit == 1 else retry + new_ids
+                id_tokens = [str(x).encode() for x in pending]
             if not id_tokens:
                 return GmailSyncSummary(
                     fetched=0,
@@ -499,12 +544,14 @@ class GmailImapPoller:
                     failed=0,
                 )
 
-            target_ids = id_tokens[-effective_limit:]
+            target_ids = id_tokens[:effective_limit] if use_uid else id_tokens[-effective_limit:]
             fetched = len(target_ids)
 
             for msg_num in target_ids:
+                before = failed
                 try:
-                    fetch_status, fetch_data = client.fetch(msg_num, "(BODY.PEEK[])")
+                    fetch_status, fetch_data = (client.uid("FETCH", msg_num, "(BODY.PEEK[])")
+                                                if use_uid else client.fetch(msg_num, "(BODY.PEEK[])"))
                     if str(fetch_status).upper() != "OK":
                         failed += 1
                         continue
@@ -530,8 +577,27 @@ class GmailImapPoller:
                     logger.warning(
                         "Failed to process Gmail message %r: %s",
                         msg_num,
-                        redact_secret(str(exc), self.app_password),
+                        type(exc).__name__,
                     )
+                finally:
+                    if use_uid:
+                        uid = int(msg_num)
+                        with repo.transaction() as run:
+                            locked = run("""UPDATE sync_locks SET expires=? WHERE workspace_id=? AND token=?""",
+                                         (to_utc_iso(utc_now()+timedelta(minutes=5)),self.workspace_id,token))
+                            if not locked.rowcount:
+                                raise GmailSyncError("Mailbox lease changed. Retry this sync.")
+                            if failed > before:
+                                run("""INSERT INTO mailbox_failures(workspace_id,mailbox,validity,uid)
+                                       VALUES (?,?,?,?) ON CONFLICT DO NOTHING""",(*key,uid))
+                            else:
+                                run("""DELETE FROM mailbox_failures WHERE workspace_id=? AND mailbox=?
+                                       AND validity=? AND uid=?""",(*key,uid))
+                            if uid > cursor:
+                                run("""INSERT INTO mailbox_progress(workspace_id,mailbox,validity,last_uid)
+                                       VALUES (?,?,?,?) ON CONFLICT(workspace_id,mailbox)
+                                       DO UPDATE SET validity=excluded.validity,last_uid=excluded.last_uid""",
+                                    (*key,uid))
         finally:
             try:
                 client.logout()

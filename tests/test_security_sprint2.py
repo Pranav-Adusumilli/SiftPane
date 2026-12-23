@@ -15,7 +15,7 @@ from app.config import Settings
 from app.db import SQLiteEventRepository
 from app.main import create_app
 from app.models import GmailSyncSummary, IntakeEventRequest
-from app.ratelimit import RateLimitRule, SlidingWindowRateLimiter
+from app.ratelimit import RateLimitRule, DatabaseRateLimiter
 from app.security import SecretCipher, hash_api_key, mask_secret
 from app.triage import SYSTEM_PROMPT, DeterministicFallbackProvider, Triager
 from app.worker import TriageWorker
@@ -81,7 +81,7 @@ def test_cross_workspace_isolation_events_kb_history_feedback_and_auth(tmp_path:
             "body": "We have a $18,000 budget and want Growth Retainer pricing in 4 weeks.",
         }
 
-        in_a1 = client.post(f"{ws_a['intake_path']}?sync=true", json=shared_payload)
+        in_a1 = client.post(f"{ws_a['intake_path']}?sync=true", headers=headers_a, json=shared_payload)
         assert in_a1.status_code == 200
         ev_a1 = in_a1.json()
         assert ev_a1["outcome"] == "triaged"
@@ -89,7 +89,7 @@ def test_cross_workspace_isolation_events_kb_history_feedback_and_auth(tmp_path:
 
         # Workspace A repeat sender from same domain adds history within Workspace A only
         in_a2 = client.post(
-            f"{ws_a['intake_path']}?sync=true",
+            f"{ws_a['intake_path']}?sync=true", headers=headers_a,
             json={
                 "source": "embed_widget",
                 "external_id": "acme_followup_2",
@@ -115,7 +115,7 @@ def test_cross_workspace_isolation_events_kb_history_feedback_and_auth(tmp_path:
         assert client.get("/feedback-examples", headers=headers_b).json()["total"] == 0
 
         # Workspace B receives identical shared_payload -> MUST NOT dedupe against A or leak A's KB/history
-        in_b1 = client.post(f"{ws_b['intake_path']}?sync=true", json=shared_payload)
+        in_b1 = client.post(f"{ws_b['intake_path']}?sync=true", headers=headers_b, json=shared_payload)
         assert in_b1.status_code == 200
         ev_b1 = in_b1.json()
         assert ev_b1["outcome"] == "triaged"
@@ -148,7 +148,7 @@ def test_cross_workspace_isolation_events_kb_history_feedback_and_auth(tmp_path:
         # Tenant workspace without own Gmail connector cannot fall back to host Gmail sync
         unconf_gmail = client.post("/connectors/gmail/sync", headers=headers_a)
         assert unconf_gmail.status_code == 400
-        assert "Widget & Connectors" in unconf_gmail.json()["detail"]
+        assert "Connections → Gmail" in unconf_gmail.json()["detail"]
 
         # Metrics strictly scoped per workspace
         metrics_a = client.get("/metrics", headers=headers_a).json()
@@ -238,8 +238,8 @@ def test_fernet_encryption_roundtrip_and_zero_plaintext_secret_leak(tmp_path: Pa
 
 
 def test_sliding_window_rate_limiting_429_and_retry_after(tmp_path: Path) -> None:
-    # 1. Deterministic unit verification of SlidingWindowRateLimiter
-    limiter = SlidingWindowRateLimiter()
+    # 1. Deterministic unit verification of DatabaseRateLimiter
+    limiter = DatabaseRateLimiter(SQLiteEventRepository(":memory:"))
     rule = RateLimitRule(max_requests=2, window_seconds=60)
     assert limiter.check_and_record("intake", "1.2.3.4", rule, now=100.0) == (True, 0)
     assert limiter.check_and_record("intake", "1.2.3.4", rule, now=120.0) == (True, 0)
@@ -248,6 +248,8 @@ def test_sliding_window_rate_limiting_429_and_retry_after(tmp_path: Path) -> Non
     assert retry_after == 35
     # After oldest timestamp slides past 60s window, request succeeds again
     assert limiter.check_and_record("intake", "1.2.3.4", rule, now=161.0) == (True, 0)
+
+    limiter.repo.close()
 
     # 2. HTTP 429 enforcement on public intake and workspace creation
     app = create_app(
@@ -402,7 +404,7 @@ def test_security_ssrf_xss_prompt_injection_and_priority_rubric(tmp_path: Path) 
         home = client.get("/")
         assert "script-src 'self'" in home.headers["content-security-policy"]
         app_js = client.get("/ui/app.js").text
-        assert "AI is triaging &amp; drafting reply..." in app_js
+        assert "Preparing a draft…" in app_js
         assert "Ctrl+Enter" in app_js
         assert "Ctrl+K" in app_js
         assert "escapeHtml(ev.body)" in app_js

@@ -121,15 +121,11 @@ class StructuredLogChannel(NotificationChannel):
             "timestamp": utc_now_iso(),
             "event": "approved_action_dispatched",
             "event_id": event.event_id,
-            "source": event.source,
-            "external_id": event.external_id,
             "intent": event.intent,
             "priority": event.priority,
-            "sender_email": event.sender_email,
-            "approved_by": event.approved_by,
+
             "approved_at": event.approved_at,
-            "next_action": event.decision.next_action if event.decision else None,
-            "final_reply_preview": reply_text[:160],
+
         }
         logger.info(json.dumps(payload, ensure_ascii=False))
         return "Logged approved action payload"
@@ -268,6 +264,8 @@ class ActionNotifier:
     @classmethod
     def from_settings(cls, settings: Settings) -> ActionNotifier:
         channels: list[NotificationChannel] = [StructuredLogChannel()]
+        if settings.actions_dry_run:
+            return cls(channels)
         if settings.slack_webhook_url:
             channels.append(
                 SlackWebhookChannel(
@@ -285,6 +283,12 @@ class ActionNotifier:
                 )
             )
         return cls(channels=channels)
+
+    def log_approval(self, event):
+        logs = [ch for ch in self.channels if ch.channel_name == "structured_log"]
+        if not logs:
+            return NotificationOutcome("dispatched", "Notification queued", [], [])
+        return ActionNotifier(logs).dispatch_approved(event)
 
     def dispatch_approved(self, event: EventResponse) -> NotificationOutcome:
         """Execute outbound notifications ONLY for human-approved non-spam events."""
@@ -320,7 +324,7 @@ class ActionNotifier:
                     "Notification channel %s failed for event %s: %s",
                     channel.channel_name,
                     event.event_id,
-                    exc,
+                    type(exc).__name__,
                 )
                 errors.append(f"{channel.channel_name}: {exc}")
 

@@ -53,9 +53,10 @@ def test_static_ui_assets_widget_csp_and_scoped_cors(tmp_path: Path) -> None:
         assert "script-src 'self'" in csp
         assert "'unsafe-inline'" not in csp
         assert "SiftPane" in html_res.text
-        assert "GitHub Issue" in html_res.text
-        assert "Inbound Email" in html_res.text
-        assert "Action Executions" in html_res.text
+        assert 'data-preset="github"' in html_res.text
+        assert 'data-preset="email"' in html_res.text
+        assert 'id="detailContainer"' in html_res.text
+        assert "Delivery results" in client.get("/ui/app.js").text
         assert "Sync Gmail" in html_res.text
         assert "syncGmailInbox" in html_res.text
 

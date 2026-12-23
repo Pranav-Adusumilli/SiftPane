@@ -48,17 +48,6 @@ class ActionExecutor(ABC):
         """Return True if this action applies to the approved event."""
 
     @abstractmethod
-    def _redact_secrets(self, text: str) -> str:
-        sanitized = text
-        for secret in (
-            self.resend_api_key,
-            self.smtp_password,
-            self.smtp_password.replace(" ", ""),
-        ):
-            if secret:
-                sanitized = sanitized.replace(secret, "[REDACTED]")
-        return sanitized[:1000]
-
     def execute(self, event: EventResponse) -> ExecutorOutcome:
         """Execute outbound side effect (or dry-run) and return outcome."""
 
@@ -90,17 +79,17 @@ class EmailReplyExecutor(ActionExecutor):
         self.timeout_seconds = timeout_seconds
         self.dry_run = bool(dry_run)
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(
-            timeout=timeout_seconds,
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=15),
-        )
+        self._client = http_client
+        if self.resend_api_key and not self.dry_run and http_client is None:
+            self._client = httpx.Client(timeout=timeout_seconds,
+                                       limits=httpx.Limits(max_keepalive_connections=5, max_connections=15))
 
     @property
     def action_type(self) -> str:
         return "send_email_reply"
 
     def close(self) -> None:
-        if self._owns_client:
+        if self._owns_client and self._client is not None:
             self._client.close()
 
     def should_run(self, event: EventResponse) -> bool:
@@ -144,6 +133,7 @@ class EmailReplyExecutor(ActionExecutor):
                 headers={
                     "Authorization": f"Bearer {self.resend_api_key}",
                     "Content-Type": "application/json",
+                    "Idempotency-Key": f"{event.event_id}:{self.action_type}",
                 },
                 json={
                     "from": self.from_address,
@@ -155,7 +145,9 @@ class EmailReplyExecutor(ActionExecutor):
             )
             resp.raise_for_status()
             data = resp.json()
-            msg_id = str(data.get("id") or event.event_id[:12])
+            if not isinstance(data.get("id"), str) or not data["id"].strip():
+                raise ValueError("No email receipt")
+            msg_id = data["id"]
             return ExecutorOutcome(status="executed", external_ref=f"resend:{msg_id}")
 
         if self.smtp_host and recipient:
@@ -163,6 +155,10 @@ class EmailReplyExecutor(ActionExecutor):
             msg["From"] = self.from_address
             msg["To"] = recipient
             msg["Subject"] = subject_line
+            thread_id = str(event.metadata.get("message_id") or "")
+            if re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", thread_id):
+                msg["In-Reply-To"] = thread_id
+                msg["References"] = thread_id
             msg.set_content(reply_text)
             try:
                 with smtplib.SMTP(
@@ -202,17 +198,17 @@ class GitHubEscalationExecutor(ActionExecutor):
         self.timeout_seconds = timeout_seconds
         self.dry_run = bool(dry_run)
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(
-            timeout=timeout_seconds,
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=15),
-        )
+        self._client = http_client
+        if self.github_token and self.target_repo and not self.dry_run and http_client is None:
+            self._client = httpx.Client(timeout=timeout_seconds,
+                                       limits=httpx.Limits(max_keepalive_connections=5, max_connections=15))
 
     @property
     def action_type(self) -> str:
         return "create_github_issue"
 
     def close(self) -> None:
-        if self._owns_client:
+        if self._owns_client and self._client is not None:
             self._client.close()
 
     def should_run(self, event: EventResponse) -> bool:
@@ -223,15 +219,7 @@ class GitHubEscalationExecutor(ActionExecutor):
         )
 
     def _redact_secrets(self, text: str) -> str:
-        sanitized = text
-        for secret in (
-            self.resend_api_key,
-            self.smtp_password,
-            self.smtp_password.replace(" ", ""),
-        ):
-            if secret:
-                sanitized = sanitized.replace(secret, "[REDACTED]")
-        return sanitized[:1000]
+        return text.replace(self.github_token, "[REDACTED]") if self.github_token else text
 
     def execute(self, event: EventResponse) -> ExecutorOutcome:
         title = f"[SiftPane P0/High] {event.subject or event.body[:80]}"
@@ -244,7 +232,7 @@ class GitHubEscalationExecutor(ActionExecutor):
             f"- **Approved By:** {event.approved_by} at {event.approved_at}\n"
             f"- **Summary:** {summary}\n"
             f"- **Next Action:** {next_action}\n\n"
-            f"#### Original Inquiry\n{event.body[:2000]}"
+            "Review the inquiry in SiftPane for additional details."
         )
 
         if not self.dry_run and self.github_token and self.target_repo:
@@ -265,6 +253,8 @@ class GitHubEscalationExecutor(ActionExecutor):
             )
             resp.raise_for_status()
             data = resp.json()
+            if not data.get("html_url") and not data.get("number"):
+                raise ValueError("No issue receipt")
             html_url = str(data.get("html_url") or f"github:{self.target_repo}#{data.get('number')}")
             return ExecutorOutcome(status="executed", external_ref=html_url)
 
@@ -285,6 +275,7 @@ class ActionDispatcher:
         executors: list[ActionExecutor] | None = None,
     ) -> None:
         self.repo = repo
+        self.host_only = False
         self.executors: list[ActionExecutor] = (
             executors
             if executors is not None
@@ -318,7 +309,7 @@ class ActionDispatcher:
         ):
             from_addr = smtp_username
 
-        return cls(
+        dispatcher = cls(
             repo=repo,
             executors=[
                 EmailReplyExecutor(
@@ -339,6 +330,8 @@ class ActionDispatcher:
                 ),
             ],
         )
+        dispatcher.host_only = True
+        return dispatcher
 
     def close(self) -> None:
         for ex in self.executors:
@@ -396,7 +389,7 @@ class ActionDispatcher:
                     "Outbound executor %s failed for %s: %s",
                     executor.action_type,
                     event.event_id,
-                    err_text,
+                    type(exc).__name__,
                 )
                 saved = self.repo.complete_action_execution(
                     execution_key=execution_key,

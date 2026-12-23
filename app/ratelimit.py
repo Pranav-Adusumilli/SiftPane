@@ -1,15 +1,19 @@
-"""Zero-Redis in-memory sliding-window rate limiter."""
+"""Database-backed sliding-window rate limiter."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-import threading
+import secrets
 import time
-from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Deque, Optional
+from datetime import datetime
 
 from fastapi import Request
+
+from app.models import utc_now
 
 
 @dataclass(frozen=True)
@@ -20,69 +24,57 @@ class RateLimitRule:
     window_seconds: int
 
 
-class SlidingWindowRateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter keyed by (bucket, client_id)."""
+class DatabaseRateLimiter:
+    """Serialize a bounded window per hashed client/scope across worker processes."""
 
-    def __init__(self, max_tracked_keys: int = 4096) -> None:
-        self._lock = threading.Lock()
-        self._events: dict[tuple[str, str], Deque[float]] = {}
-        self._max_tracked_keys = max(64, max_tracked_keys)
+    def __init__(self, repo):
+        self.repo = repo
 
-    def check_and_record(
-        self,
-        bucket: str,
-        client_id: str,
-        rule: RateLimitRule,
-        now: Optional[float] = None,
-    ) -> tuple[bool, int]:
-        """Check whether the request fits inside the sliding window and record it if allowed.
-
-        Returns:
-            (allowed, retry_after_seconds): retry_after_seconds is 0 when allowed.
-        """
-        if rule.max_requests <= 0 or rule.window_seconds <= 0:
+    def check_and_record(self, bucket, client_id, rule, now=None, *, execute=None):
+        key = hashlib.sha256(f"{bucket}/{client_id}".encode()).hexdigest()
+        with nullcontext(execute) if execute else self.repo.transaction() as run:
+            if bucket == "workspace-model":
+                paused = run(
+                    "SELECT resume_at FROM provider_pauses WHERE workspace_id=?", (client_id,)
+                ).fetchone()
+                if paused:
+                    remaining = (
+                        datetime.fromisoformat(paused["resume_at"]) - utc_now()
+                    ).total_seconds()
+                    if remaining > 0:
+                        return False, math.ceil(remaining)
+            # Lock and read the window in one statement, even if an expiry sweep
+            # removes the previous row just before the insert.
+            clock = ",EXTRACT(EPOCH FROM clock_timestamp()) AS ts" if self.repo.postgres else ""
+            row = run(
+                """INSERT INTO rate_windows(bucket,hits,expires) VALUES (?, '[]', 0)
+                       ON CONFLICT(bucket) DO UPDATE SET bucket=excluded.bucket
+                       RETURNING hits"""
+                + clock,
+                (key,),
+            ).fetchone()
+            if now is None:
+                now = float(row["ts"]) if self.repo.postgres else time.time()
+            hits = [t for t in json.loads(row["hits"]) if t > now - rule.window_seconds]
+            if len(hits) >= rule.max_requests:
+                return False, max(1, math.ceil(hits[0] + rule.window_seconds - now))
+            hits.append(now)
+            run(
+                "UPDATE rate_windows SET hits=?, expires=? WHERE bucket=?",
+                (json.dumps(hits), now + rule.window_seconds, key),
+            )
+            if secrets.randbelow(256) == 0:
+                # Bound cleanup work and skip buckets being charged on other replicas.
+                lock = " FOR UPDATE SKIP LOCKED" if self.repo.postgres else ""
+                run(
+                    """DELETE FROM rate_windows WHERE expires < ? AND bucket IN
+                       (SELECT bucket FROM rate_windows WHERE expires < ?
+                        ORDER BY expires LIMIT 512"""
+                    + lock
+                    + ")",
+                    (now, now),
+                )
             return True, 0
-
-        ts = time.monotonic() if now is None else now
-        cutoff = ts - float(rule.window_seconds)
-        key = (bucket, client_id or "unknown")
-
-        with self._lock:
-            dq = self._events.get(key)
-            if dq is None:
-                if len(self._events) >= self._max_tracked_keys:
-                    self._prune_expired_locked(ts)
-                dq = deque()
-                self._events[key] = dq
-
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
-
-            if len(dq) >= rule.max_requests:
-                oldest = dq[0]
-                retry_after = max(1, math.ceil((oldest + float(rule.window_seconds)) - ts))
-                return False, retry_after
-
-            dq.append(ts)
-            return True, 0
-
-    def _prune_expired_locked(self, now: float) -> None:
-        """Evict empty/stale buckets to keep memory bounded."""
-        stale_keys = [
-            key for key, dq in self._events.items() if not dq or (now - dq[-1]) > 3600.0
-        ]
-        for key in stale_keys:
-            del self._events[key]
-        if len(self._events) >= self._max_tracked_keys:
-            # Drop oldest 25% keys if still full under heavy distinct-IP load.
-            drop_count = max(1, len(self._events) // 4)
-            for key in list(self._events.keys())[:drop_count]:
-                del self._events[key]
-
-    def clear(self) -> None:
-        """Reset all tracked windows (useful in isolated tests)."""
-        with self._lock:
-            self._events.clear()
 
 
 def extract_client_ip(request: Request) -> str:

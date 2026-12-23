@@ -14,9 +14,21 @@ services:
       - key: ASYNC_INTAKE_ENABLED
         value: "true"
       - key: WORKER_CONCURRENCY
+        value: "2"
+      - key: WORKSPACE_CONCURRENCY
         value: "1"
+      - key: WORKSPACE_INTAKE_PER_MIN
+        value: "120"
+      - key: WORKSPACE_OPERATIONS_PER_MIN
+        value: "12"
+      - key: GMAIL_AUTO_SYNC_INTERVAL_SECONDS
+        value: "60"
+      - key: WORKSPACE_MODEL_PER_MIN
+        value: "60"
+      - key: WORKSPACE_DELIVERY_PER_MIN
+        value: "30"
       - key: WORKER_IDLE_POLL_SECONDS
-        value: "360"
+        value: "30"
       - key: SANDBOX_AUTOSEED
         value: "true"
       - key: PUBLIC_SANDBOX_READONLY

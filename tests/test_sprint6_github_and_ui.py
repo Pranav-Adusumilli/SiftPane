@@ -265,8 +265,8 @@ def test_signed_github_test_endpoint_and_sandbox_protection(tmp_path: Path) -> N
         gh_status = next(
             it for it in client.get("/connectors", headers=h_ws).json()["items"] if it["connector_type"] == "github"
         )
-        assert gh_status["last_status"] == "connected"
-        assert gh_status["last_sync_at"] is not None
+        assert gh_status["last_status"] == "configured"
+        assert gh_status["last_sync_at"] is None
 
 
 def test_stage6b_ui_csp_blue_palette_and_widget_bindings(tmp_path: Path) -> None:
@@ -302,9 +302,9 @@ def test_stage6b_ui_csp_blue_palette_and_widget_bindings(tmp_path: Path) -> None
     assert ".widget-iframe" not in app_js
     assert '"/w/" + encodeURIComponent(state.workspaceId || "default") + "/intake"' in app_js
     assert 'button.textContent = "Sending..."' in app_js or 'btn.textContent = "Sending..."' in app_js
-    assert "Quick local test: 1) Check Enable" in index_html
-    assert "Dry Run (Safe Mode)" in index_html
-    assert "Dry Run (Safe Mode)" in app_js
+    assert "Set up a shared secret" in index_html
+    assert "Simulated actions never send email" in index_html
+    assert 'isLiveEmail ? "Live" : "Simulation"' in app_js
     assert "event_created" in app_js and "event_updated" in app_js and "event_triaged" in app_js
     assert "queued_or_processing" in app_js
     assert 'apiJson("/connectors")' in app_js
@@ -398,7 +398,7 @@ def test_processing_status_counts_and_actions_dry_run_mode(tmp_path: Path) -> No
 
         # Approving a triaged event when ACTIONS_DRY_RUN=true records dry_run instead of calling Resend/SMTP
         synced = client.post(
-            f"/w/{ws_id}/intake?sync=true",
+            f"/w/{ws_id}/intake?sync=true", headers=h_ws,
             json={
                 "source": "embed_widget",
                 "external_id": "dry_run_sync_2",

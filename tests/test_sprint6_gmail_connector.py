@@ -125,7 +125,7 @@ def test_gmail_test_connection_unconfigured_auth_error_ssrf_and_success(tmp_path
         # 1. Unconfigured workspace fails cleanly with 400
         r_unconf = client.post("/connectors/gmail/test", headers=h_a)
         assert r_unconf.status_code == 400
-        assert "App Password" in r_unconf.json()["detail"]
+        assert "app password" in r_unconf.json()["detail"].lower()
 
         # 2. SSRF protection blocks loopback/private IMAP hosts when testing/saving
         r_ssrf = client.put(

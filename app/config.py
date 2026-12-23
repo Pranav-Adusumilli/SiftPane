@@ -116,8 +116,13 @@ class Settings:
     # Async outbox & lease-based background worker settings
     async_intake_enabled: bool = True
     worker_concurrency: int = 2
+    workspace_concurrency: int = 2
+    workspace_intake_per_min: int = 120
+    workspace_operations_per_min: int = 12
+    workspace_model_per_min: int = 60
+    workspace_delivery_per_min: int = 30
     worker_poll_interval_ms: int = 250
-    worker_idle_poll_seconds: float = 0.0
+    worker_idle_poll_seconds: float = 30.0
     job_lease_seconds: float = 30.0
     max_retry_attempts: int = 3
     backoff_base_seconds: float = 1.0
@@ -134,6 +139,8 @@ class Settings:
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = 20.0
     llm_reasoning_effort: str = ""
+    llm_max_body_chars: int = 4000
+    llm_min_request_interval_seconds: float = 0.0
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
 
@@ -209,9 +216,7 @@ class Settings:
         if raw_idle_poll is not None and raw_idle_poll.strip() != "":
             worker_idle_poll = max(0.0, float(raw_idle_poll.strip()))
         else:
-            worker_idle_poll = (
-                360.0 if resolved_db_url.startswith(("postgres://", "postgresql://")) else 0.0
-            )
+            worker_idle_poll = 30.0
         return cls(
             app_name=os.getenv("APP_NAME", "SiftPane"),
             app_env=os.getenv("APP_ENV", "development"),
@@ -221,7 +226,12 @@ class Settings:
             sandbox_autoseed=_env_bool("SANDBOX_AUTOSEED", False),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             async_intake_enabled=_env_bool("ASYNC_INTAKE_ENABLED", True),
-            worker_concurrency=max(1, int(os.getenv("WORKER_CONCURRENCY", "2"))),
+            worker_concurrency=max(1, min(32, int(os.getenv("WORKER_CONCURRENCY", "2")))),
+            workspace_concurrency=max(1, int(os.getenv("WORKSPACE_CONCURRENCY", "2"))),
+            workspace_intake_per_min=max(1, int(os.getenv("WORKSPACE_INTAKE_PER_MIN", "120"))),
+            workspace_operations_per_min=max(1, int(os.getenv("WORKSPACE_OPERATIONS_PER_MIN", "12"))),
+            workspace_model_per_min=max(1, int(os.getenv("WORKSPACE_MODEL_PER_MIN", "60"))),
+            workspace_delivery_per_min=max(1, int(os.getenv("WORKSPACE_DELIVERY_PER_MIN", "30"))),
             worker_poll_interval_ms=max(20, int(os.getenv("WORKER_POLL_INTERVAL_MS", "250"))),
             worker_idle_poll_seconds=worker_idle_poll,
             job_lease_seconds=max(1.0, float(os.getenv("JOB_LEASE_SECONDS", "30"))),
@@ -239,6 +249,10 @@ class Settings:
             llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip(),
             llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "20")),
             llm_reasoning_effort=os.getenv("LLM_REASONING_EFFORT", "").strip().lower(),
+            llm_max_body_chars=max(400, int(os.getenv("LLM_MAX_BODY_CHARS", "4000"))),
+            llm_min_request_interval_seconds=max(
+                0.0, float(os.getenv("LLM_MIN_REQUEST_INTERVAL_SECONDS", "0.0"))
+            ),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip(),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", "").strip(),

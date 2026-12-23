@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 from urllib.parse import urlparse
@@ -58,8 +63,21 @@ class PoisonPillError(TriageError):
 class LLMProviderError(TriageError):
     """Raised when an external LLM provider returns an HTTP/network/API error."""
 
-    def __init__(self, message: str, *, retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool = True,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+        is_rate_limit: bool = False,
+        is_payload_too_large: bool = False,
+    ) -> None:
         super().__init__(message, retryable=retryable)
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+        self.is_rate_limit = is_rate_limit
+        self.is_payload_too_large = is_payload_too_large
 
 
 @dataclass(frozen=True)
@@ -116,18 +134,186 @@ Rules:
 _MAX_LLM_RAW_CHARS = 256_000
 _FENCE_REGEX = re.compile(r"```(?:json)?\s*([\s\S]*?)```", flags=re.IGNORECASE)
 _SECRET_QUERY_REGEX = re.compile(r"(?i)([?&](?:key|api_key|token|secret)=)[^&\s'\"]+")
+_PROVIDER_SECRET_REGEX = re.compile(
+    r"\b(?:gsk_[A-Za-z0-9_-]+|sk-or-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+|"
+    r"AIza[A-Za-z0-9_-]+|csk-[A-Za-z0-9_-]+|xai-[A-Za-z0-9_-]+)\b"
+)
+_BEARER_SECRET_REGEX = re.compile(r"(?i)(Bearer\s+)\S+")
+_LONG_URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
+_RETRY_AFTER_MIN_SEC_RE = re.compile(
+    r"(?i)(?:try\s+again\s+in|retry\s+(?:after|in))\s+"
+    r"(?:(\d+(?:\.\d+)?)\s*m(?:in(?:utes?)?)?\s*)?"
+    r"(\d+(?:\.\d+)?)\s*s(?:ec(?:onds?)?)?\b"
+)
+_RETRY_AFTER_MS_RE = re.compile(
+    r"(?i)(?:try\s+again\s+in|retry\s+(?:after|in))\s+(\d+(?:\.\d+)?)\s*ms\b"
+)
+_RETRY_AFTER_MIN_ONLY_RE = re.compile(
+    r"(?i)(?:try\s+again\s+in|retry\s+(?:after|in))\s+(\d+(?:\.\d+)?)\s*m(?:in(?:utes?)?)?\b"
+)
+_OVERFLOW_PHRASES = (
+    "context length",
+    "maximum context",
+    "prompt is too long",
+    "request too large",
+    "tokens exceed",
+    "payload too large",
+)
 
 
-def _sanitize_error_text(exc: Exception) -> str:
-    """Strip query-string credentials from HTTP client exception strings."""
-    return _SECRET_QUERY_REGEX.sub(r"\1[REDACTED]", str(exc))[:1000]
+def redact_provider_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Mask query-string tokens, Bearer headers, and known provider API key prefixes."""
+    if not text:
+        return ""
+    cleaned = _SECRET_QUERY_REGEX.sub(r"\1[REDACTED]", text)
+    cleaned = _BEARER_SECRET_REGEX.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _PROVIDER_SECRET_REGEX.sub("[REDACTED]", cleaned)
+    for raw_secret in extra_secrets:
+        token = (raw_secret or "").strip()
+        if len(token) >= 4:
+            cleaned = cleaned.replace(token, "[REDACTED]")
+    return cleaned
+
+
+def _sanitize_error_text(exc: Exception, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Strip query-string credentials and API key prefixes from client error strings."""
+    return redact_provider_secrets(str(exc), extra_secrets=extra_secrets)[:1000]
+
+
+def normalize_openai_base_url(raw_url: str) -> str:
+    """Trim whitespace/slashes and strip accidental '/chat/completions' suffix cleanly."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if cleaned.lower().endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")].rstrip("/")
+    return cleaned
 
 
 def _validate_http_base_url(url: str) -> str:
-    parsed = urlparse(url)
+    cleaned = normalize_openai_base_url(url)
+    parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"Invalid LLM base URL scheme/host: {url!r}")
-    return url.rstrip("/")
+    return cleaned
+
+
+def compact_text_for_llm(text: str, max_chars: int = 4000) -> str:
+    """
+    Compact noisy tracking URLs and whitespace for LLM prompts without mutating stored DB text.
+    """
+    if not text:
+        return ""
+
+    def _shorten_url(match: re.Match[str]) -> str:
+        url = match.group(0)
+        if len(url) > 120:
+            return "[link]"
+        if len(url) > 100 and "?" in url:
+            return url.split("?", 1)[0]
+        return url
+
+    compacted = _LONG_URL_REGEX.sub(_shorten_url, text)
+    compacted = compacted.replace("\r\n", "\n").replace("\r", "\n")
+    compacted = re.sub(r"[ \t]{2,}", " ", compacted)
+    compacted = re.sub(r"\n{3,}", "\n\n", compacted).strip()
+
+    if max_chars > 0 and len(compacted) > max_chars:
+        suffix = "\n[...truncated for triage...]"
+        keep = max(0, max_chars - len(suffix))
+        if keep > 0:
+            return compacted[:keep].rstrip() + suffix
+        return compacted[:max_chars]
+    return compacted
+
+
+def _parse_retry_after_seconds(headers: Mapping[str, str], body_text: str) -> float | None:
+    """Extract numeric/HTTP-date Retry-After header or body retry window hints."""
+    raw_hdr = headers.get("retry-after") or headers.get("Retry-After") or ""
+    raw_hdr = raw_hdr.strip()
+    if raw_hdr:
+        try:
+            return max(0.0, float(raw_hdr))
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(raw_hdr)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+            except Exception:  # noqa: BLE001
+                pass
+
+    if body_text:
+        m_min_sec = _RETRY_AFTER_MIN_SEC_RE.search(body_text)
+        if m_min_sec:
+            mins = float(m_min_sec.group(1) or 0.0)
+            secs = float(m_min_sec.group(2))
+            return max(0.0, mins * 60.0 + secs)
+        m_ms = _RETRY_AFTER_MS_RE.search(body_text)
+        if m_ms:
+            return max(0.0, float(m_ms.group(1)) / 1000.0)
+        m_min = _RETRY_AFTER_MIN_ONLY_RE.search(body_text)
+        if m_min:
+            return max(0.0, float(m_min.group(1)) * 60.0)
+    return None
+
+
+def _extract_provider_error_detail(resp: httpx.Response, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Extract error.message from JSON error responses or fallback to sanitized snippet."""
+    msg = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err_obj = data.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                msg = str(err_obj["message"])
+            elif isinstance(err_obj, str) and err_obj.strip():
+                msg = err_obj
+            elif data.get("message"):
+                msg = str(data["message"])
+            elif data.get("detail"):
+                msg = str(data["detail"])
+    except Exception:  # noqa: BLE001
+        pass
+    if not msg.strip():
+        msg = (resp.text or resp.reason_phrase or f"HTTP {resp.status_code}").strip()
+    return redact_provider_secrets(msg, extra_secrets=extra_secrets)[:240]
+
+
+def _adapt_openai_payload_for_error(payload: dict[str, Any], lowered_error: str) -> bool:
+    """
+    Mutate Chat Completions payload for known provider parameter incompatibilities.
+
+    Returns True only if at least one parameter was modified so the caller may retry safely.
+    """
+    changed = False
+    if "max_tokens" in payload and "max_tokens" in lowered_error and any(
+        hint in lowered_error
+        for hint in ("max_completion_tokens", "unsupported", "not supported", "invalid", "unknown", "unrecognized")
+    ):
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+        changed = True
+    elif "max_completion_tokens" in payload and "max_completion_tokens" in lowered_error and any(
+        hint in lowered_error
+        for hint in ("max_tokens", "unsupported", "not supported", "invalid", "unknown", "unrecognized")
+    ):
+        payload["max_tokens"] = payload.pop("max_completion_tokens")
+        changed = True
+
+    if "reasoning_effort" in payload and "reasoning_effort" in lowered_error:
+        payload.pop("reasoning_effort", None)
+        changed = True
+
+    if ("temperature" in lowered_error or "top_p" in lowered_error) and (
+        "temperature" in payload or "top_p" in payload
+    ):
+        payload.pop("temperature", None)
+        payload.pop("top_p", None)
+        changed = True
+
+    if ("response_format" in lowered_error or "json_object" in lowered_error) and "response_format" in payload:
+        payload.pop("response_format", None)
+        changed = True
+
+    return changed
 
 
 def _strip_trailing_commas_outside_strings(text: str) -> str:
@@ -258,8 +444,29 @@ def extract_and_repair_json(raw_text: str) -> str:
     return json.dumps(parsed, ensure_ascii=False)
 
 
+class ModelBudgetExceeded(LLMProviderError):
+    """Local throttling is a deferral, not a failed provider attempt."""
+
+    def __init__(self, delay: float):
+        super().__init__("Workspace model request budget reached", is_rate_limit=True,
+                         retry_after_seconds=delay)
+
+
 class LLMProvider(ABC):
     """Provider-agnostic interface for JSON-structured LLM completions."""
+
+    before_request = None
+    on_rate_limit = None
+
+    def _post(self, *args, **kwargs):
+        if self.before_request is not None:
+            self.before_request()
+        response = self._client.post(*args, **kwargs)
+        if response.status_code == 429 and self.on_rate_limit is not None:
+            # Apply to diagnostics and synchronous calls as well as background jobs.
+            hint = _parse_retry_after_seconds(response.headers, response.text)
+            self.on_rate_limit(15 if hint is None else hint)
+        return response
 
     @property
     @abstractmethod
@@ -295,7 +502,7 @@ class LLMProvider(ABC):
 
 class OpenAICompatibleLLMProvider(LLMProvider):
     """
-    Works with OpenAI, Groq, OpenRouter, Together, vLLM, Ollama, and Gemini OpenAI API.
+    Works with OpenAI, Groq, OpenRouter, Cerebras, Gemini OpenAI API, Anthropic compat, Ollama, and vLLM.
     """
 
     def __init__(
@@ -306,12 +513,16 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         timeout_seconds: float = 20.0,
         http_client: httpx.Client | None = None,
         reasoning_effort: str = "",
+        min_request_interval_seconds: float = 0.0,
     ) -> None:
-        self.api_key = api_key
-        self.model = model
+        self.api_key = (api_key or "").strip()
+        self.model = (model or "gpt-4o-mini").strip()
         self.base_url = _validate_http_base_url(base_url)
         self.timeout_seconds = timeout_seconds
-        self.reasoning_effort = reasoning_effort.strip().lower()
+        self.reasoning_effort = (reasoning_effort or "").strip().lower()
+        self.min_request_interval_seconds = max(0.0, float(min_request_interval_seconds))
+        self._throttle_lock = threading.Lock()
+        self._last_request_at = 0.0
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(
             timeout=timeout_seconds,
@@ -326,6 +537,16 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         if self._owns_client:
             self._client.close()
 
+    def _respect_min_interval(self) -> None:
+        if self.min_request_interval_seconds <= 0.0:
+            return
+        with self._throttle_lock:
+            now = time.monotonic()
+            wait = self.min_request_interval_seconds - (now - self._last_request_at)
+            if wait > 0.0:
+                time.sleep(wait)
+            self._last_request_at = time.monotonic()
+
     def complete_with_usage(self, system_prompt: str, user_prompt: str) -> LLMCompletion:
         url = f"{self.base_url}/chat/completions"
         headers = {
@@ -335,6 +556,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         payload: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.0,
+            "max_tokens": 900,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -350,34 +572,96 @@ class OpenAICompatibleLLMProvider(LLMProvider):
             resolved_effort = "none"
         if resolved_effort:
             payload["reasoning_effort"] = resolved_effort
+
+        secrets_tuple = (self.api_key,)
         try:
-            resp = self._client.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
-            resp.raise_for_status()
-            data = resp.json()
-            text = str(data["choices"][0]["message"]["content"])
-            usage = data.get("usage") or {}
-            prompt_tokens = int(usage.get("prompt_tokens") or 0)
-            completion_tokens = int(usage.get("completion_tokens") or 0)
-            total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-            model_used = str(data.get("model") or self.model)
-            return LLMCompletion(
-                text=text,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                model_used=model_used,
-            )
-        except httpx.HTTPStatusError as exc:
-            retryable = _is_retryable_http_status(exc.response.status_code)
-            raise LLMProviderError(
-                f"OpenAI-compatible API error: {_sanitize_error_text(exc)}",
-                retryable=retryable,
-            ) from exc
+            for attempt in range(3):
+                self._respect_min_interval()
+                resp = self._post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout_seconds,
+                )
+                if resp.is_error:
+                    status_code = resp.status_code
+                    detail = _extract_provider_error_detail(resp, extra_secrets=secrets_tuple)
+                    raw_snip = redact_provider_secrets(
+                        resp.text[:500] if resp.text else "",
+                        extra_secrets=secrets_tuple,
+                    )
+                    lowered_err = f"{detail} {raw_snip}".lower()
+
+                    if status_code == 413 or (
+                        status_code in (400, 422) and any(p in lowered_err for p in _OVERFLOW_PHRASES)
+                    ):
+                        raise LLMProviderError(
+                            f"OpenAI-compatible API ({status_code}) payload/context error: {detail}",
+                            retryable=True,
+                            status_code=status_code,
+                            is_payload_too_large=True,
+                        )
+
+                    if status_code == 429:
+                        retry_after = _parse_retry_after_seconds(resp.headers, resp.text or "")
+                        raise LLMProviderError(
+                            f"OpenAI-compatible API rate limit (429): {detail}",
+                            retryable=True,
+                            status_code=429,
+                            retry_after_seconds=retry_after,
+                            is_rate_limit=True,
+                        )
+
+                    if status_code in {400, 422} and attempt < 2:
+                        if _adapt_openai_payload_for_error(payload, lowered_err):
+                            continue
+
+                    hint = ""
+                    if status_code == 401:
+                        hint = " Check that your API key is valid and matches the Base URL/provider."
+                    elif status_code == 404:
+                        hint = (
+                            " Check that Base URL ends with /v1 and verify the model ID "
+                            "(e.g. 'openai/' prefix on Groq/OpenRouter)."
+                        )
+                    raise LLMProviderError(
+                        f"OpenAI-compatible API ({status_code}): {detail}{hint}",
+                        retryable=_is_retryable_http_status(status_code),
+                        status_code=status_code,
+                    )
+
+                data = resp.json()
+                message_obj = data["choices"][0]["message"]
+                raw_content = message_obj.get("content")
+                if raw_content is None or not str(raw_content).strip():
+                    raise LLMProviderError(
+                        "OpenAI-compatible model returned empty content (reasoning may have "
+                        "consumed the token budget). Set Reasoning Effort to 'low' or omit it.",
+                        retryable=True,
+                        status_code=resp.status_code,
+                    )
+                text = str(raw_content)
+                usage = data.get("usage") or {}
+                prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                completion_tokens = int(usage.get("completion_tokens") or 0)
+                total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+                model_used = str(data.get("model") or self.model)
+                return LLMCompletion(
+                    text=text,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    model_used=model_used,
+                )
+        except LLMProviderError:
+            raise
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise LLMProviderError(
-                f"OpenAI-compatible API error: {_sanitize_error_text(exc)}",
+                f"OpenAI-compatible API error: {_sanitize_error_text(exc, extra_secrets=secrets_tuple)}",
                 retryable=True,
             ) from exc
+
+        raise LLMProviderError("OpenAI-compatible API exhausted compatibility retries", retryable=False)
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> str:
         return self.complete_with_usage(system_prompt, user_prompt).text
@@ -425,7 +709,7 @@ class AnthropicLLMProvider(LLMProvider):
             "messages": [{"role": "user", "content": user_prompt}],
         }
         try:
-            resp = self._client.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
+            resp = self._post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
             resp.raise_for_status()
             data = resp.json()
             blocks = data.get("content", [])
@@ -444,14 +728,22 @@ class AnthropicLLMProvider(LLMProvider):
                 model_used=model_used,
             )
         except httpx.HTTPStatusError as exc:
-            retryable = _is_retryable_http_status(exc.response.status_code)
+            code = exc.response.status_code
+            detail = _extract_provider_error_detail(exc.response, extra_secrets=(self.api_key,))
+            retryable = _is_retryable_http_status(code)
             raise LLMProviderError(
-                f"Anthropic API error: {_sanitize_error_text(exc)}",
+                f"Anthropic API ({code}): {detail}",
                 retryable=retryable,
+                status_code=code,
+                retry_after_seconds=_parse_retry_after_seconds(exc.response.headers, exc.response.text or "")
+                if code == 429
+                else None,
+                is_rate_limit=(code == 429),
+                is_payload_too_large=(code == 413),
             ) from exc
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise LLMProviderError(
-                f"Anthropic API error: {_sanitize_error_text(exc)}",
+                f"Anthropic API error: {_sanitize_error_text(exc, extra_secrets=(self.api_key,))}",
                 retryable=True,
             ) from exc
 
@@ -501,7 +793,7 @@ class GeminiLLMProvider(LLMProvider):
             },
         }
         try:
-            resp = self._client.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
+            resp = self._post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
             resp.raise_for_status()
             data = resp.json()
             text = str(data["candidates"][0]["content"]["parts"][0]["text"])
@@ -518,14 +810,22 @@ class GeminiLLMProvider(LLMProvider):
                 model_used=model_used,
             )
         except httpx.HTTPStatusError as exc:
-            retryable = _is_retryable_http_status(exc.response.status_code)
+            code = exc.response.status_code
+            detail = _extract_provider_error_detail(exc.response, extra_secrets=(self.api_key,))
+            retryable = _is_retryable_http_status(code)
             raise LLMProviderError(
-                f"Gemini API error: {_sanitize_error_text(exc)}",
+                f"Gemini API ({code}): {detail}",
                 retryable=retryable,
+                status_code=code,
+                retry_after_seconds=_parse_retry_after_seconds(exc.response.headers, exc.response.text or "")
+                if code == 429
+                else None,
+                is_rate_limit=(code == 429),
+                is_payload_too_large=(code == 413),
             ) from exc
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             raise LLMProviderError(
-                f"Gemini API error: {_sanitize_error_text(exc)}",
+                f"Gemini API error: {_sanitize_error_text(exc, extra_secrets=(self.api_key,))}",
                 retryable=True,
             ) from exc
 
@@ -944,13 +1244,9 @@ class DeterministicFallbackProvider(LLMProvider):
         elif "48 hours" in kb_text_all and intent == "client_project":
             kb_extra_sentence = " After our 20-minute discovery call, we typically deliver a milestone proposal within 48 hours."
         elif "15 minutes" in kb_text_all and intent == "support_bug" and priority == "high":
-            kb_extra_sentence = " Per our P0 SLA, an on-call systems engineer has been alerted for immediate triage."
+            kb_extra_sentence = " Please include the affected environment so we can route this promptly."
 
         feedback_hint = ""
-        for fb in feedback_examples:
-            if fb.get("feedback_type") == "edited_approval" and fb.get("review_notes"):
-                feedback_hint = f" (Aligned with reviewer guidance: {str(fb['review_notes'])[:100]})"
-                break
 
         # 4. Contextual next_action and polite draft_reply
         if intent == "client_project":
@@ -982,9 +1278,9 @@ class DeterministicFallbackProvider(LLMProvider):
                 f"and send status update.{feedback_hint}"
             )
             urgency_ack = (
-                "We've flagged this as high priority and our engineering team is investigating immediately."
+                "This appears urgent. We'll review the impact as a priority."
                 if priority == "high"
-                else "Our support engineering team is reviewing the details now."
+                else "We'll review the details you shared."
             )
             draft_reply = (
                 f"{greeting_line}\n\n"
@@ -1033,7 +1329,22 @@ class DeterministicFallbackProvider(LLMProvider):
         return json.dumps(decision, ensure_ascii=False)
 
 
-def build_llm_provider(settings: Settings) -> LLMProvider:
+class _RejectCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
+
+
+def tenant_http_client(*, transport=None) -> httpx.Client:
+    """Provider credentials go on individual requests only. Keep no tenant session state."""
+    return httpx.Client(
+        cookies=CookieJar(policy=_RejectCookies()),
+        limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+        follow_redirects=False,
+        transport=transport,
+    )
+
+
+def build_llm_provider(settings: Settings, *, http_client: httpx.Client | None = None) -> LLMProvider:
     """Resolve the active LLMProvider from configuration, defaulting safely to local fallback."""
     mode = (settings.llm_provider or "auto").lower()
 
@@ -1041,53 +1352,61 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
         return DeterministicFallbackProvider()
 
     if mode == "openai_compatible":
-        if not settings.llm_api_key:
+        if not settings.llm_api_key.strip():
             raise ValueError("LLM_PROVIDER=openai_compatible requires LLM_API_KEY")
         return OpenAICompatibleLLMProvider(
             api_key=settings.llm_api_key,
             model=settings.llm_model,
             base_url=settings.llm_base_url,
+            http_client=http_client,
             timeout_seconds=settings.llm_timeout_seconds,
             reasoning_effort=settings.llm_reasoning_effort,
+            min_request_interval_seconds=settings.llm_min_request_interval_seconds,
         )
 
     if mode == "anthropic":
-        key = settings.llm_api_key or settings.anthropic_api_key
+        key = settings.llm_api_key.strip() or settings.anthropic_api_key.strip()
         if not key:
             raise ValueError("LLM_PROVIDER=anthropic requires LLM_API_KEY or ANTHROPIC_API_KEY")
         return AnthropicLLMProvider(
             api_key=key,
             model=settings.llm_model or "claude-3-5-haiku-latest",
+            http_client=http_client,
             timeout_seconds=settings.llm_timeout_seconds,
         )
 
     if mode == "gemini":
-        key = settings.llm_api_key or settings.gemini_api_key
+        key = settings.llm_api_key.strip() or settings.gemini_api_key.strip()
         if not key:
             raise ValueError("LLM_PROVIDER=gemini requires LLM_API_KEY or GEMINI_API_KEY")
         return GeminiLLMProvider(
             api_key=key,
             model=settings.llm_model or "gemini-2.5-flash",
+            http_client=http_client,
             timeout_seconds=settings.llm_timeout_seconds,
         )
 
     # auto mode
-    if settings.llm_api_key:
+    if settings.llm_api_key.strip():
         return OpenAICompatibleLLMProvider(
             api_key=settings.llm_api_key,
             model=settings.llm_model,
             base_url=settings.llm_base_url,
+            http_client=http_client,
             timeout_seconds=settings.llm_timeout_seconds,
             reasoning_effort=settings.llm_reasoning_effort,
+            min_request_interval_seconds=settings.llm_min_request_interval_seconds,
         )
-    if settings.anthropic_api_key:
+    if settings.anthropic_api_key.strip():
         return AnthropicLLMProvider(
-            api_key=settings.anthropic_api_key,
+            api_key=settings.anthropic_api_key.strip(),
+            http_client=http_client,
             timeout_seconds=settings.llm_timeout_seconds,
         )
-    if settings.gemini_api_key:
+    if settings.gemini_api_key.strip():
         return GeminiLLMProvider(
-            api_key=settings.gemini_api_key,
+            api_key=settings.gemini_api_key.strip(),
+            http_client=http_client,
             timeout_seconds=settings.llm_timeout_seconds,
         )
     return DeterministicFallbackProvider()
@@ -1102,13 +1421,16 @@ class TriageResult:
     latency_ms: float
     provider: str
     usage: TokenUsage
+    fallback_reason: str | None = None
+    used_context: bool = True
 
 
 class Triager:
     """Orchestrates prompt construction, LLM call, JSON repair, and strict Pydantic validation."""
 
-    def __init__(self, provider: LLMProvider) -> None:
+    def __init__(self, provider: LLMProvider, max_body_chars: int = 4000) -> None:
         self.provider = provider
+        self.max_body_chars = max(400, int(max_body_chars))
 
     @property
     def provider_name(self) -> str:
@@ -1130,6 +1452,7 @@ class Triager:
         cls,
         intake: IntakeEventRequest,
         context: EnrichedContext | None = None,
+        max_body_chars: int = 4000,
     ) -> str:
         sections: list[str] = []
         if context is not None:
@@ -1151,7 +1474,7 @@ class Triager:
                     "inquiry_excerpt": f.inquiry_excerpt,
                     "ai_draft_reply": f.ai_draft_reply,
                     "human_final_reply": f.human_final_reply,
-                    "review_notes": f.review_notes,
+
                 }
                 for f in context.feedback_examples
             ]
@@ -1170,7 +1493,7 @@ class Triager:
             "sender_name": intake.sender_name,
             "sender_email": intake.sender_email,
             "subject": intake.subject,
-            "body": intake.body,
+            "body": compact_text_for_llm(intake.body, max_chars=max_body_chars),
             "metadata": intake.metadata,
         }
         serialized = cls._escape_xml_tags(json.dumps(payload, ensure_ascii=False))
@@ -1202,11 +1525,39 @@ class Triager:
         """
         Execute triage with optional EnrichedContext, extract telemetry, and validate TriageDecision.
 
-        Raises TriageError subclasses on provider failure or schema validation errors.
+        On HTTP 413 / context overflow, retries once compactly without context (body <= 1200 chars),
+        and if still overflowing falls back to DeterministicFallbackProvider with strict HITL gating.
         """
         started = time.perf_counter()
-        user_prompt = self.build_user_prompt(intake, context=context)
-        completion = self.provider.complete_with_usage(SYSTEM_PROMPT, user_prompt)
+        user_prompt = self.build_user_prompt(
+            intake,
+            context=context,
+            max_body_chars=self.max_body_chars,
+        )
+        fallback_reason: str | None = None
+        used_context = context is not None
+        effective_provider = self.provider.provider_name
+        try:
+            completion = self.provider.complete_with_usage(SYSTEM_PROMPT, user_prompt)
+        except LLMProviderError as exc:
+            if not exc.is_payload_too_large:
+                raise
+            used_context = False
+            compact_prompt = self.build_user_prompt(
+                intake,
+                context=None,
+                max_body_chars=min(1200, self.max_body_chars),
+            )
+            try:
+                completion = self.provider.complete_with_usage(SYSTEM_PROMPT, compact_prompt)
+            except LLMProviderError as retry_exc:
+                if not retry_exc.is_payload_too_large:
+                    raise
+                fallback = DeterministicFallbackProvider()
+                completion = fallback.complete_with_usage(SYSTEM_PROMPT, compact_prompt)
+                effective_provider = fallback.provider_name
+                fallback_reason = "Fell back to deterministic triage after 413 payload/context limit"
+
         repaired_json = extract_and_repair_json(completion.text)
         try:
             decision = TriageDecision.model_validate_json(repaired_json)
@@ -1215,7 +1566,7 @@ class Triager:
 
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         target_status = self.resolve_target_status(decision)
-        model_used = completion.model_used or self.provider.provider_name
+        model_used = completion.model_used or effective_provider
         cost_usd = calculate_cost_usd(
             model_used=model_used,
             prompt_tokens=completion.prompt_tokens,
@@ -1232,6 +1583,8 @@ class Triager:
             decision=decision,
             target_status=target_status,
             latency_ms=latency_ms,
-            provider=self.provider.provider_name,
+            provider=effective_provider,
             usage=usage,
+            fallback_reason=fallback_reason,
+            used_context=used_context,
         )

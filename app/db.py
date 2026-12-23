@@ -9,10 +9,10 @@ import re
 import sqlite3
 import threading
 from abc import ABC, abstractmethod
-from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from app.operations import ClaimLost, OPERATIONS_DDL, inline_claim, Operations
 from app.models import (
     ALL_INTENTS,
     ALL_STATUSES,
@@ -29,7 +29,6 @@ from app.models import (
     KnowledgeBaseStatusResponse,
     MetricsResponse,
     NotificationStatus,
-    PriorInteractionSummary,
     ReindexResponse,
     RetrievedChunk,
     SenderHistorySummary,
@@ -39,8 +38,6 @@ from app.models import (
     WorkspaceConnectorRecord,
     WorkspaceRecord,
     compute_event_id,
-    to_utc_iso,
-    utc_now,
     utc_now_iso,
 )
 
@@ -172,7 +169,7 @@ def build_safe_fts5_match_expr(tokens: list[str]) -> str:
     return " OR ".join(f'"{tok}"' for tok in tokens)
 
 
-class EventRepository(ABC):
+class EventRepository(Operations, ABC):
     """
     Storage-agnostic repository interface.
 
@@ -279,13 +276,6 @@ class EventRepository(ABC):
     ) -> tuple[EventResponse, bool]:
         """Atomically claim a new event for intake or return the existing row."""
 
-    @abstractmethod
-    def claim_next_queued_job(
-        self,
-        worker_id: str,
-        lease_seconds: float,
-    ) -> tuple[EventResponse | None, bool]:
-        """Atomically acquire a lease on the next eligible queued or stale-leased event."""
 
     @abstractmethod
     def claim_existing_for_replay(
@@ -336,6 +326,7 @@ class EventRepository(ABC):
         provider: str,
         usage: TokenUsage | None = None,
         context_used: ContextUsedSummary | None = None,
+        *, claim_token: str,
     ) -> EventResponse:
         """Persist validated TriageDecision, telemetry, context traceability, and status."""
 
@@ -346,6 +337,7 @@ class EventRepository(ABC):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         """Record synchronous triage failure with error message and latency."""
 
@@ -358,6 +350,7 @@ class EventRepository(ABC):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         """Return a leased event to queued with exponential backoff timestamp."""
 
@@ -370,6 +363,7 @@ class EventRepository(ABC):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         """Move an exhausted or poison-pill event to dead_letter."""
 
@@ -399,6 +393,8 @@ class EventRepository(ABC):
         final_reply: str | None,
         notes: str | None,
         workspace_id: str = "default",
+        review_version: str | None = None,
+        plan=None,
     ) -> EventResponse:
         """Transition needs_approval -> approved atomically."""
 
@@ -418,6 +414,7 @@ class EventRepository(ABC):
         rejected_by: str,
         reason: str | None,
         workspace_id: str = "default",
+        review_version: str | None = None,
     ) -> EventResponse:
         """Transition needs_approval/failed/dead_letter -> rejected atomically."""
 
@@ -581,6 +578,24 @@ class EventRepository(ABC):
         mark_db_managed: bool = True,
     ) -> bool:
         """Delete a persisted Markdown KB document for workspace_id."""
+
+    @abstractmethod
+    def prune_non_seed_events(
+        self,
+        workspace_id: str,
+        keep_external_ids: set[str],
+    ) -> int:
+        """Delete events in workspace_id whose external_id is not in keep_external_ids."""
+
+    @abstractmethod
+    def append_audit_entry(
+        self,
+        event_id: str,
+        action: str,
+        actor: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Append an immutable audit log entry for an existing event."""
 
     @abstractmethod
     def close(self) -> None:
@@ -833,7 +848,10 @@ class SQLiteEventRepository(EventRepository):
                     );
                     CREATE INDEX IF NOT EXISTS idx_workspace_connectors_type_enabled
                         ON workspace_connectors(connector_type, enabled);
-                    """
+                    CREATE INDEX IF NOT EXISTS idx_list_ws ON events(workspace_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_domain_ws ON events(workspace_id,
+                      lower(substr(sender_email, instr(sender_email, '@') + 1)), created_at DESC);
+                    """ + OPERATIONS_DDL
                 )
                 self._conn.execute(
                     """
@@ -974,7 +992,7 @@ class SQLiteEventRepository(EventRepository):
     def _row_to_workspace_connector(row: sqlite3.Row) -> WorkspaceConnectorRecord:
         raw_type = str(row["connector_type"])
         connector_type: ConnectorType = (
-            raw_type if raw_type in {"github", "gmail", "forms"} else "forms"  # type: ignore[assignment]
+            raw_type if raw_type in {"github", "gmail", "forms", "resend"} else "forms"  # type: ignore[assignment]
         )
         return WorkspaceConnectorRecord(
             workspace_id=str(row["workspace_id"]),
@@ -1225,6 +1243,7 @@ class SQLiteEventRepository(EventRepository):
             intake.source,
             intake.external_id,
             intake.body,
+            submission=intake.metadata.get("adapter") == "workspace_form" and bool(intake.external_id),
         )
         event_id = (
             base_id
@@ -1232,6 +1251,7 @@ class SQLiteEventRepository(EventRepository):
             else hashlib.sha256(f"{workspace_id}\x1f{base_id}".encode("utf-8")).hexdigest()
         )
         now = utc_now_iso()
+        claim = inline_claim() if initial_status == "processing" else (None, None)
         metadata_json = json.dumps(intake.metadata or {}, ensure_ascii=False)
 
         with self._lock:
@@ -1242,9 +1262,9 @@ class SQLiteEventRepository(EventRepository):
                         event_id, workspace_id, source, external_id, sender_name, sender_email,
                         subject, body, normalized_body, raw_metadata_json,
                         status, attempt_count, max_attempts,
-                        notification_status, created_at, updated_at
+                        notification_status, created_at, updated_at, worker_id, lease_expires_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'not_sent', ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'not_sent', ?, ?, ?, ?)
                     """,
                     (
                         event_id,
@@ -1261,6 +1281,7 @@ class SQLiteEventRepository(EventRepository):
                         max_attempts,
                         now,
                         now,
+                        *claim,
                     ),
                 )
 
@@ -1280,6 +1301,11 @@ class SQLiteEventRepository(EventRepository):
                     assert created is not None
                     return created, True
 
+                if force_reprocess:
+                    previous = self._conn.execute("SELECT status FROM events WHERE event_id=?", (event_id,)).fetchone()
+                    if previous and previous["status"] == "approved":
+                        raise InvalidStateTransitionError("Approved events cannot be replayed")
+
                 if not force_reprocess:
                     self._conn.execute(
                         """
@@ -1298,6 +1324,8 @@ class SQLiteEventRepository(EventRepository):
                     )
                     existing = self._get_event_locked(event_id, workspace_id=workspace_id)
                     assert existing is not None
+                    if not self.same_submission(intake, existing):
+                        raise InvalidStateTransitionError("Submission ID already used with different fields. Submit again with a new ID.")
                     return existing, False
 
                 self._conn.execute(
@@ -1307,8 +1335,8 @@ class SQLiteEventRepository(EventRepository):
                         attempt_count = 0,
                         max_attempts = ?,
                         next_retry_at = NULL,
-                        lease_expires_at = NULL,
-                        worker_id = NULL,
+                        lease_expires_at = ?,
+                        worker_id = ?,
                         dlq_reason = NULL,
                         error_msg = NULL,
                         prompt_tokens = 0,
@@ -1329,7 +1357,7 @@ class SQLiteEventRepository(EventRepository):
                         updated_at = ?
                     WHERE event_id = ? AND workspace_id = ?
                     """,
-                    (initial_status, max_attempts, now, event_id, workspace_id),
+                    (initial_status, max_attempts, claim[1], claim[0], now, event_id, workspace_id),
                 )
                 self._append_audit_locked(
                     event_id,
@@ -1342,84 +1370,6 @@ class SQLiteEventRepository(EventRepository):
                 assert reclaimed is not None
                 return reclaimed, True
 
-    def claim_next_queued_job(
-        self,
-        worker_id: str,
-        lease_seconds: float,
-    ) -> tuple[EventResponse | None, bool]:
-        now_dt = utc_now()
-        now_iso = to_utc_iso(now_dt)
-        lease_expires_iso = to_utc_iso(now_dt + timedelta(seconds=lease_seconds))
-
-        with self._lock:
-            with self._conn:
-                row = self._conn.execute(
-                    """
-                    SELECT event_id, status, worker_id, lease_expires_at
-                    FROM events
-                    WHERE
-                        (status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-                        OR
-                        (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
-                    ORDER BY
-                        CASE WHEN status = 'processing' THEN 0 ELSE 1 END ASC,
-                        COALESCE(next_retry_at, created_at) ASC,
-                        created_at ASC,
-                        rowid ASC
-                    LIMIT 1
-                    """,
-                    (now_iso, now_iso),
-                ).fetchone()
-
-                if row is None:
-                    return None, False
-
-                event_id = str(row["event_id"])
-                recovered = str(row["status"]) == "processing"
-
-                cursor = self._conn.execute(
-                    """
-                    UPDATE events
-                    SET status = 'processing',
-                        worker_id = ?,
-                        lease_expires_at = ?,
-                        next_retry_at = NULL,
-                        updated_at = ?
-                    WHERE event_id = ?
-                      AND (
-                          (status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-                          OR
-                          (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
-                      )
-                    """,
-                    (worker_id, lease_expires_iso, now_iso, event_id, now_iso, now_iso),
-                )
-                if cursor.rowcount == 0:
-                    return None, False
-
-                if recovered:
-                    self._append_audit_locked(
-                        event_id,
-                        action="lease_recovered",
-                        actor=f"worker:{worker_id}",
-                        details={
-                            "previous_worker_id": row["worker_id"],
-                            "expired_lease_at": row["lease_expires_at"],
-                            "new_lease_expires_at": lease_expires_iso,
-                        },
-                        timestamp=now_iso,
-                    )
-                else:
-                    self._append_audit_locked(
-                        event_id,
-                        action="lease_acquired",
-                        actor=f"worker:{worker_id}",
-                        details={"lease_expires_at": lease_expires_iso},
-                        timestamp=now_iso,
-                    )
-
-                claimed = self._get_event_locked(event_id, workspace_id=None)
-                return claimed, recovered
 
     def claim_existing_for_replay(
         self,
@@ -1428,22 +1378,25 @@ class SQLiteEventRepository(EventRepository):
         workspace_id: str = "default",
     ) -> tuple[EventResponse | None, bool]:
         now = utc_now_iso()
+        token, expires = inline_claim()
         with self._lock:
             existing = self._get_event_locked(event_id, workspace_id=workspace_id)
             if existing is None:
                 return None, False
 
+            if existing.status == "approved":
+                return existing, False
             if existing.status != "failed" and not force_reprocess:
                 return existing, False
 
             with self._conn:
-                self._conn.execute(
+                changed = self._conn.execute(
                     """
                     UPDATE events
                     SET status = 'processing',
                         next_retry_at = NULL,
-                        lease_expires_at = NULL,
-                        worker_id = NULL,
+                        lease_expires_at = ?,
+                        worker_id = ?,
                         dlq_reason = NULL,
                         error_msg = NULL,
                         approved_by = NULL,
@@ -1456,10 +1409,12 @@ class SQLiteEventRepository(EventRepository):
                         notification_detail = NULL,
                         reprocess_count = reprocess_count + 1,
                         updated_at = ?
-                    WHERE event_id = ? AND workspace_id = ?
+                    WHERE event_id = ? AND workspace_id = ? AND updated_at = ? AND status = ?
                     """,
-                    (now, event_id, workspace_id),
+                    (expires, token, now, event_id, workspace_id, existing.updated_at, existing.status),
                 )
+                if not changed.rowcount:
+                    raise InvalidStateTransitionError("Event changed during replay")
                 self._append_audit_locked(
                     event_id,
                     action="replay_started",
@@ -1569,6 +1524,7 @@ class SQLiteEventRepository(EventRepository):
         provider: str,
         usage: TokenUsage | None = None,
         context_used: ContextUsedSummary | None = None,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1598,7 +1554,7 @@ class SQLiteEventRepository(EventRepository):
                         lease_expires_at = NULL,
                         worker_id = NULL,
                         updated_at = ?
-                    WHERE event_id = ?
+                    WHERE event_id = ? AND worker_id = ? AND status = 'processing' AND lease_expires_at > ?
                     """,
                     (
                         status,
@@ -1615,11 +1571,11 @@ class SQLiteEventRepository(EventRepository):
                         context_json,
                         rounded_latency,
                         now,
-                        event_id,
+                        event_id, claim_token, now,
                     ),
                 )
                 if cursor.rowcount == 0:
-                    raise EventNotFoundError(f"Event '{event_id}' not found")
+                    raise ClaimLost(event_id)
 
                 self._append_audit_locked(
                     event_id,
@@ -1652,6 +1608,7 @@ class SQLiteEventRepository(EventRepository):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1668,12 +1625,12 @@ class SQLiteEventRepository(EventRepository):
                         lease_expires_at = NULL,
                         worker_id = NULL,
                         updated_at = ?
-                    WHERE event_id = ?
+                    WHERE event_id = ? AND worker_id = ? AND status = 'processing' AND lease_expires_at > ?
                     """,
-                    (safe_error, provider, rounded_latency, now, event_id),
+                    (safe_error, provider, rounded_latency, now, event_id, claim_token, now),
                 )
                 if cursor.rowcount == 0:
-                    raise EventNotFoundError(f"Event '{event_id}' not found")
+                    raise ClaimLost(event_id)
 
                 self._append_audit_locked(
                     event_id,
@@ -1694,6 +1651,7 @@ class SQLiteEventRepository(EventRepository):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1712,12 +1670,12 @@ class SQLiteEventRepository(EventRepository):
                         triage_provider = ?,
                         latency_ms = ?,
                         updated_at = ?
-                    WHERE event_id = ?
+                    WHERE event_id = ? AND worker_id = ? AND status = 'processing' AND lease_expires_at > ?
                     """,
-                    (attempt_count, next_retry_at, safe_error, provider, rounded_latency, now, event_id),
+                    (attempt_count, next_retry_at, safe_error, provider, rounded_latency, now, event_id, claim_token, now),
                 )
                 if cursor.rowcount == 0:
-                    raise EventNotFoundError(f"Event '{event_id}' not found")
+                    raise ClaimLost(event_id)
 
                 self._append_audit_locked(
                     event_id,
@@ -1742,6 +1700,7 @@ class SQLiteEventRepository(EventRepository):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1762,7 +1721,7 @@ class SQLiteEventRepository(EventRepository):
                         triage_provider = ?,
                         latency_ms = ?,
                         updated_at = ?
-                    WHERE event_id = ?
+                    WHERE event_id = ? AND worker_id = ? AND status = 'processing' AND lease_expires_at > ?
                     """,
                     (
                         attempt_count,
@@ -1771,11 +1730,11 @@ class SQLiteEventRepository(EventRepository):
                         provider,
                         rounded_latency,
                         now,
-                        event_id,
+                        event_id, claim_token, now,
                     ),
                 )
                 if cursor.rowcount == 0:
-                    raise EventNotFoundError(f"Event '{event_id}' not found")
+                    raise ClaimLost(event_id)
 
                 self._append_audit_locked(
                     event_id,
@@ -1896,12 +1855,16 @@ class SQLiteEventRepository(EventRepository):
         final_reply: str | None,
         notes: str | None,
         workspace_id: str = "default",
+        review_version: str | None = None,
+        plan=None,
     ) -> EventResponse:
         now = utc_now_iso()
         with self._lock:
             existing = self._get_event_locked(event_id, workspace_id=workspace_id)
             if existing is None:
                 raise EventNotFoundError(f"Event '{event_id}' not found")
+            if review_version and review_version != existing.review_version:
+                raise InvalidStateTransitionError("Review changed. Reload the current draft.")
             if existing.status != "needs_approval":
                 raise InvalidStateTransitionError(
                     f"Cannot approve event in status '{existing.status}'; expected 'needs_approval'"
@@ -1912,7 +1875,7 @@ class SQLiteEventRepository(EventRepository):
             edited = final_reply is not None and final_reply.strip() != original_reply.strip()
 
             with self._conn:
-                self._conn.execute(
+                updated_row = self._conn.execute(
                     """
                     UPDATE events
                     SET status = 'approved',
@@ -1921,10 +1884,12 @@ class SQLiteEventRepository(EventRepository):
                         approved_at = ?,
                         review_notes = ?,
                         updated_at = ?
-                    WHERE event_id = ? AND workspace_id = ? AND status = 'needs_approval'
+                    WHERE event_id = ? AND workspace_id = ? AND updated_at = ? AND status = ?
                     """,
-                    (resolved_reply, approved_by, now, notes, now, event_id, workspace_id),
+                    (resolved_reply, approved_by, now, notes, now, event_id, workspace_id, existing.updated_at, existing.status),
                 )
+                if not updated_row.rowcount:
+                    raise InvalidStateTransitionError("Review already changed")
                 self._append_audit_locked(
                     event_id,
                     action="approved",
@@ -1934,6 +1899,8 @@ class SQLiteEventRepository(EventRepository):
                 )
                 updated = self._get_event_locked(event_id, workspace_id=workspace_id)
                 assert updated is not None
+                if plan:
+                    plan(self._conn.execute, updated)
                 return updated
 
     def record_notification_result(
@@ -1974,12 +1941,15 @@ class SQLiteEventRepository(EventRepository):
         rejected_by: str,
         reason: str | None,
         workspace_id: str = "default",
+        review_version: str | None = None,
     ) -> EventResponse:
         now = utc_now_iso()
         with self._lock:
             existing = self._get_event_locked(event_id, workspace_id=workspace_id)
             if existing is None:
                 raise EventNotFoundError(f"Event '{event_id}' not found")
+            if review_version and review_version != existing.review_version:
+                raise InvalidStateTransitionError("Review changed. Reload the current draft.")
             if existing.status not in {"needs_approval", "failed", "dead_letter"}:
                 raise InvalidStateTransitionError(
                     f"Cannot reject event in status '{existing.status}'; "
@@ -1987,7 +1957,7 @@ class SQLiteEventRepository(EventRepository):
                 )
 
             with self._conn:
-                self._conn.execute(
+                updated_row = self._conn.execute(
                     """
                     UPDATE events
                     SET status = 'rejected',
@@ -1995,10 +1965,12 @@ class SQLiteEventRepository(EventRepository):
                         rejected_at = ?,
                         review_notes = ?,
                         updated_at = ?
-                    WHERE event_id = ? AND workspace_id = ?
+                    WHERE event_id = ? AND workspace_id = ? AND updated_at = ? AND status = ?
                     """,
-                    (rejected_by, now, reason, now, event_id, workspace_id),
+                    (rejected_by, now, reason, now, event_id, workspace_id, existing.updated_at, existing.status),
                 )
+                if not updated_row.rowcount:
+                    raise InvalidStateTransitionError("Review already changed")
                 self._append_audit_locked(
                     event_id,
                     action="rejected",
@@ -2010,112 +1982,8 @@ class SQLiteEventRepository(EventRepository):
                 assert updated is not None
                 return updated
 
-    def get_sender_history(
-        self,
-        sender_email: str | None,
-        exclude_event_id: str | None = None,
-        limit: int = 3,
-        workspace_id: str = "default",
-    ) -> SenderHistorySummary:
-        if not sender_email or "@" not in sender_email:
-            return SenderHistorySummary()
-
-        norm_email = sender_email.strip().lower()
-        _, _, raw_domain = norm_email.partition("@")
-        domain = raw_domain.strip().lower()
-        is_corporate = bool(domain) and domain not in GENERIC_PUBLIC_DOMAINS
-        excluded = exclude_event_id or ""
-
-        with self._lock:
-            if is_corporate:
-                rows = self._conn.execute(
-                    """
-                    SELECT event_id, status, intent, priority, subject, body,
-                           triage_decision_json, sender_email, created_at
-                    FROM events
-                    WHERE workspace_id = ?
-                      AND event_id != ?
-                      AND sender_email IS NOT NULL
-                      AND (
-                          LOWER(sender_email) = ?
-                          OR (
-                              INSTR(sender_email, '@') > 0
-                              AND LOWER(SUBSTR(sender_email, INSTR(sender_email, '@') + 1)) = ?
-                          )
-                      )
-                    ORDER BY created_at DESC, rowid DESC
-                    """,
-                    (workspace_id, excluded, norm_email, domain),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT event_id, status, intent, priority, subject, body,
-                           triage_decision_json, sender_email, created_at
-                    FROM events
-                    WHERE workspace_id = ?
-                      AND event_id != ?
-                      AND sender_email IS NOT NULL
-                      AND LOWER(sender_email) = ?
-                    ORDER BY created_at DESC, rowid DESC
-                    """,
-                    (workspace_id, excluded, norm_email),
-                ).fetchall()
-
-        if not rows:
-            return SenderHistorySummary(corporate_domain=domain if is_corporate else None)
-
-        matched_email = any(str(r["sender_email"]).strip().lower() == norm_email for r in rows)
-        matched_domain = is_corporate and any(
-            str(r["sender_email"]).strip().lower() != norm_email for r in rows
-        )
-        matched_by: Literal["email", "corporate_domain", "email_and_domain"]
-        if matched_email and matched_domain:
-            matched_by = "email_and_domain"
-        elif matched_domain:
-            matched_by = "corporate_domain"
-        else:
-            matched_by = "email"
-
-        previous_intents: list[str] = []
-        seen_intents: set[str] = set()
-        recent_interactions: list[PriorInteractionSummary] = []
-
-        for idx, r in enumerate(rows):
-            intent_val = r["intent"]
-            if intent_val and intent_val not in seen_intents:
-                seen_intents.add(str(intent_val))
-                previous_intents.append(str(intent_val))
-
-            if idx < limit:
-                summary_text = ""
-                if r["triage_decision_json"]:
-                    try:
-                        summary_text = str(json.loads(r["triage_decision_json"]).get("summary") or "")
-                    except (ValueError, TypeError):
-                        summary_text = ""
-                if not summary_text:
-                    summary_text = (r["subject"] or r["body"] or "")[:160]
-                recent_interactions.append(
-                    PriorInteractionSummary(
-                        event_id=str(r["event_id"]),
-                        status=r["status"],
-                        intent=intent_val,
-                        priority=r["priority"],
-                        summary=summary_text[:240],
-                        created_at=str(r["created_at"]),
-                    )
-                )
-
-        return SenderHistorySummary(
-            prior_event_count=len(rows),
-            is_repeat_sender=True,
-            matched_by=matched_by,
-            corporate_domain=domain if is_corporate else None,
-            previous_intents=previous_intents,
-            last_seen_at=str(rows[0]["created_at"]),
-            recent_interactions=recent_interactions,
-        )
+    def get_sender_history(self, sender_email, exclude_event_id=None, limit=3, workspace_id="default"):
+        return self.sender_summary(sender_email, exclude_event_id, limit, workspace_id, GENERIC_PUBLIC_DOMAINS)
 
     def record_feedback_example(
         self,
@@ -2312,7 +2180,7 @@ class SQLiteEventRepository(EventRepository):
                             timestamp=now,
                         )
                         return self._row_to_action_execution(existing), False
-                    if cur_status == "in_progress" and not force:
+                    if cur_status in {"pending","uncertain","in_progress"} and not force:
                         return None, False
                     self._conn.execute(
                         """
@@ -2387,7 +2255,6 @@ class SQLiteEventRepository(EventRepository):
                 SELECT * FROM action_executions
                 WHERE event_id = ?
                   AND workspace_id = ?
-                  AND status IN ('executed', 'dry_run', 'failed')
                 ORDER BY created_at ASC, rowid ASC
                 """,
                 (event_id, workspace_id),
@@ -2573,6 +2440,7 @@ class SQLiteEventRepository(EventRepository):
 
         with self._lock:
             with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
                 existing = self._conn.execute(
                     """
                     SELECT id, source_file, section_title, content_hash
@@ -2902,6 +2770,47 @@ class SQLiteEventRepository(EventRepository):
                         (workspace_id,),
                     )
                 return cur.rowcount > 0
+
+    def prune_non_seed_events(
+        self,
+        workspace_id: str,
+        keep_external_ids: set[str],
+    ) -> int:
+        with self._lock:
+            with self._conn:
+                if keep_external_ids:
+                    keep_list = sorted(keep_external_ids)
+                    placeholders = ", ".join("?" for _ in keep_list)
+                    cur = self._conn.execute(
+                        f"""
+                        DELETE FROM events
+                        WHERE workspace_id = ?
+                          AND (external_id IS NULL OR external_id NOT IN ({placeholders}))
+                        """,
+                        [workspace_id, *keep_list],
+                    )
+                else:
+                    cur = self._conn.execute(
+                        "DELETE FROM events WHERE workspace_id = ?",
+                        (workspace_id,),
+                    )
+                return int(cur.rowcount or 0)
+
+    def append_audit_entry(
+        self,
+        event_id: str,
+        action: str,
+        actor: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            with self._conn:
+                self._append_audit_locked(
+                    event_id=event_id,
+                    action=action,
+                    actor=actor,
+                    details=details,
+                )
 
     def close(self) -> None:
         with self._lock:

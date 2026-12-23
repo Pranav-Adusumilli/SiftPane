@@ -6,7 +6,6 @@ import json
 import math
 import statistics
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -59,6 +58,7 @@ class EvalReport(BaseModel):
     provider: str
     dataset_path: str
     total_cases: int
+    correct_cases: int = 0
     succeeded_cases: int
     failed_cases: int
     intent_accuracy: float
@@ -253,6 +253,8 @@ class EvalRunner:
             provider=self.provider.provider_name,
             dataset_path=self.dataset_path.as_posix(),
             total_cases=n,
+            correct_cases=sum(r.intent_correct and r.priority_correct and r.hitl_safe and r.kb_hit is not False
+                              for r in results),
             succeeded_cases=succeeded,
             failed_cases=failed,
             intent_accuracy=intent_acc,
@@ -281,6 +283,7 @@ def format_eval_table(report: EvalReport) -> str:
     lines = [
         f"=== SiftPane Evaluation Report ({report.provider}) ===",
         f"Dataset                  : {report.dataset_path} ({report.total_cases} cases)",
+        f"All checks correct       : {report.correct_cases} / {report.total_cases}",
         f"Succeeded / Failed       : {report.succeeded_cases} / {report.failed_cases}",
         f"Intent Accuracy          : {report.intent_accuracy * 100:.1f}%",
         f"Macro-F1                 : {report.macro_f1:.4f}",
@@ -308,7 +311,7 @@ def format_eval_markdown(report: EvalReport) -> str:
     )
     rows = [
         f"| Provider | `{report.provider}` |",
-        f"| Golden Dataset Cases | {report.total_cases} ({report.succeeded_cases} passed, {report.failed_cases} failed) |",
+        f"| Golden Dataset Cases | {report.total_cases} ({report.succeeded_cases} completed, {report.failed_cases} failed, {report.correct_cases} correct) |",
         f"| Intent Accuracy | **{report.intent_accuracy * 100:.1f}%** |",
         f"| Macro-F1 Score | **{report.macro_f1:.4f}** |",
         f"| Priority Accuracy | **{report.priority_accuracy * 100:.1f}%** |",

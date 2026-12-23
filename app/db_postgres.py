@@ -7,7 +7,6 @@ import json
 import math
 import re
 import time
-from datetime import timedelta
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -22,6 +21,7 @@ from app.db import (
     InvalidStateTransitionError,
     sanitize_fts5_tokens,
 )
+from app.operations import ClaimLost, OPERATIONS_DDL, inline_claim
 from app.models import (
     ALL_INTENTS,
     ALL_STATUSES,
@@ -38,18 +38,14 @@ from app.models import (
     KnowledgeBaseStatusResponse,
     MetricsResponse,
     NotificationStatus,
-    PriorInteractionSummary,
     ReindexResponse,
     RetrievedChunk,
-    SenderHistorySummary,
     TokenUsage,
     TriageDecision,
     WorkerStatusInfo,
     WorkspaceConnectorRecord,
     WorkspaceRecord,
     compute_event_id,
-    to_utc_iso,
-    utc_now,
     utc_now_iso,
 )
 
@@ -90,6 +86,8 @@ class PostgresEventRepository(EventRepository):
     recovering idle Neon scale-to-zero connections), prepare_threshold=None (PgBouncer
     transaction-pool safe), FOR UPDATE SKIP LOCKED worker leasing, and tsvector + GIN FTS.
     """
+
+    postgres = True
 
     def __init__(
         self,
@@ -132,6 +130,7 @@ class PostgresEventRepository(EventRepository):
                     cur.execute(
                         """
                         SELECT
+                            to_regclass('public.siftpane_migrations') IS NOT NULL AS v2,
                             to_regclass('public.workspaces') IS NOT NULL AS has_ws,
                             to_regclass('public.workspace_connectors') IS NOT NULL AS has_ws_connectors,
                             to_regclass('public.events') IS NOT NULL AS has_events,
@@ -153,7 +152,8 @@ class PostgresEventRepository(EventRepository):
                     if not row or not all(bool(v) for v in row.values()):
                         return False
                     cur.execute(
-                        "SELECT EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = 'default') AS has_def"
+                        """SELECT EXISTS (SELECT 1 FROM workspaces WHERE workspace_id = 'default')
+                        AND EXISTS (SELECT 1 FROM siftpane_migrations WHERE version=2) AS has_def"""
                     )
                     def_row = cur.fetchone()
                     return bool(def_row and def_row.get("has_def"))
@@ -346,7 +346,9 @@ class PostgresEventRepository(EventRepository):
         );
         CREATE INDEX IF NOT EXISTS idx_action_exec_ws_event
             ON action_executions(workspace_id, event_id, created_at ASC);
-        """
+        CREATE INDEX IF NOT EXISTS idx_list_ws ON events(workspace_id, created_at DESC, seq DESC);
+        CREATE INDEX IF NOT EXISTS idx_domain_ws ON events(workspace_id, split_part(lower(sender_email), '@', 2), created_at DESC, seq DESC);
+        """ + OPERATIONS_DDL
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
@@ -357,6 +359,8 @@ class PostgresEventRepository(EventRepository):
                     connect_timeout=25,
                 ) as conn:
                     with conn.cursor() as cur:
+                        # Serialize first-time schema setup across simultaneous process starts.
+                        cur.execute("SELECT pg_advisory_xact_lock(71083224)")
                         for stmt in ddl.strip().split(";"):
                             s = stmt.strip()
                             if s:
@@ -589,7 +593,7 @@ class PostgresEventRepository(EventRepository):
     def _row_to_workspace_connector(row: dict[str, Any]) -> WorkspaceConnectorRecord:
         raw_type = str(row["connector_type"])
         connector_type: ConnectorType = (
-            raw_type if raw_type in {"github", "gmail", "forms"} else "forms"  # type: ignore[assignment]
+            raw_type if raw_type in {"github", "gmail", "forms", "resend"} else "forms"  # type: ignore[assignment]
         )
         return WorkspaceConnectorRecord(
             workspace_id=str(row["workspace_id"]),
@@ -756,6 +760,7 @@ class PostgresEventRepository(EventRepository):
             intake.source,
             intake.external_id,
             intake.body,
+            submission=intake.metadata.get("adapter") == "workspace_form" and bool(intake.external_id),
         )
         event_id = (
             base_id
@@ -763,6 +768,7 @@ class PostgresEventRepository(EventRepository):
             else hashlib.sha256(f"{workspace_id}\x1f{base_id}".encode("utf-8")).hexdigest()
         )
         now = utc_now_iso()
+        claim = inline_claim() if initial_status == "processing" else (None, None)
         metadata_json = json.dumps(intake.metadata or {}, ensure_ascii=False)
 
         with self._pool.connection() as conn:
@@ -774,9 +780,9 @@ class PostgresEventRepository(EventRepository):
                             event_id, workspace_id, source, external_id, sender_name, sender_email,
                             subject, body, normalized_body, raw_metadata_json,
                             status, attempt_count, max_attempts,
-                            notification_status, created_at, updated_at
+                            notification_status, created_at, updated_at, worker_id, lease_expires_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, 'not_sent', %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, 'not_sent', %s, %s, %s, %s)
                         ON CONFLICT (event_id) DO NOTHING
                         RETURNING *
                         """,
@@ -795,6 +801,7 @@ class PostgresEventRepository(EventRepository):
                             max_attempts,
                             now,
                             now,
+                            *claim,
                         ),
                     )
                     inserted = cur.fetchone()
@@ -812,6 +819,12 @@ class PostgresEventRepository(EventRepository):
                             timestamp=now,
                         )
                         return self._row_to_event(inserted), True
+
+                    if force_reprocess:
+                        cur.execute("SELECT status FROM events WHERE event_id=%s FOR UPDATE", (event_id,))
+                        previous = cur.fetchone()
+                        if previous and previous["status"] == "approved":
+                            raise InvalidStateTransitionError("Approved events cannot be replayed")
 
                     if not force_reprocess:
                         cur.execute(
@@ -832,6 +845,8 @@ class PostgresEventRepository(EventRepository):
                         )
                         existing = self._get_event_cur(cur, event_id, workspace_id=workspace_id)
                         assert existing is not None
+                        if not self.same_submission(intake, existing):
+                            raise InvalidStateTransitionError("Submission ID already used with different fields. Submit again with a new ID.")
                         return existing, False
 
                     cur.execute(
@@ -841,8 +856,8 @@ class PostgresEventRepository(EventRepository):
                             attempt_count = 0,
                             max_attempts = %s,
                             next_retry_at = NULL,
-                            lease_expires_at = NULL,
-                            worker_id = NULL,
+                            lease_expires_at = %s,
+                            worker_id = %s,
                             dlq_reason = NULL,
                             error_msg = NULL,
                             prompt_tokens = 0,
@@ -864,7 +879,7 @@ class PostgresEventRepository(EventRepository):
                         WHERE event_id = %s AND workspace_id = %s
                         RETURNING *
                         """,
-                        (initial_status, max_attempts, now, event_id, workspace_id),
+                        (initial_status, max_attempts, claim[1], claim[0], now, event_id, workspace_id),
                     )
                     reclaimed = cur.fetchone()
                     assert reclaimed is not None
@@ -878,74 +893,6 @@ class PostgresEventRepository(EventRepository):
                     )
                     return self._row_to_event(reclaimed), True
 
-    def claim_next_queued_job(
-        self,
-        worker_id: str,
-        lease_seconds: float,
-    ) -> tuple[EventResponse | None, bool]:
-        now_dt = utc_now()
-        now_iso = to_utc_iso(now_dt)
-        lease_expires_iso = to_utc_iso(now_dt + timedelta(seconds=lease_seconds))
-
-        with self._pool.connection() as conn:
-            with conn.transaction():
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        WITH candidate AS (
-                            SELECT event_id, status AS prev_status, worker_id AS prev_worker,
-                                   lease_expires_at AS prev_lease
-                            FROM events
-                            WHERE (status = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= %s))
-                               OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at < %s)
-                            ORDER BY
-                                CASE WHEN status = 'processing' THEN 0 ELSE 1 END ASC,
-                                created_at ASC,
-                                seq ASC
-                            LIMIT 1
-                            FOR UPDATE SKIP LOCKED
-                        )
-                        UPDATE events e
-                        SET status = 'processing',
-                            worker_id = %s,
-                            lease_expires_at = %s,
-                            next_retry_at = NULL,
-                            updated_at = %s
-                        FROM candidate c
-                        WHERE e.event_id = c.event_id
-                        RETURNING e.*, c.prev_status, c.prev_worker, c.prev_lease
-                        """,
-                        (now_iso, now_iso, worker_id, lease_expires_iso, now_iso),
-                    )
-                    row = cur.fetchone()
-                    if row is None:
-                        return None, False
-
-                    event_id = str(row["event_id"])
-                    recovered = str(row["prev_status"]) == "processing"
-                    if recovered:
-                        self._append_audit(
-                            cur,
-                            event_id,
-                            action="lease_recovered",
-                            actor=f"worker:{worker_id}",
-                            details={
-                                "previous_worker_id": row["prev_worker"],
-                                "expired_lease_at": row["prev_lease"],
-                                "new_lease_expires_at": lease_expires_iso,
-                            },
-                            timestamp=now_iso,
-                        )
-                    else:
-                        self._append_audit(
-                            cur,
-                            event_id,
-                            action="lease_acquired",
-                            actor=f"worker:{worker_id}",
-                            details={"lease_expires_at": lease_expires_iso},
-                            timestamp=now_iso,
-                        )
-                    return self._row_to_event(row), recovered
 
     def claim_existing_for_replay(
         self,
@@ -954,12 +901,17 @@ class PostgresEventRepository(EventRepository):
         workspace_id: str = "default",
     ) -> tuple[EventResponse | None, bool]:
         now = utc_now_iso()
+        token, expires = inline_claim()
         with self._pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    existing = self._get_event_cur(cur, event_id, workspace_id=workspace_id)
+                    cur.execute("SELECT * FROM events WHERE event_id=%s AND workspace_id=%s FOR UPDATE", (event_id, workspace_id))
+                    raw = cur.fetchone()
+                    existing = self._row_to_event(raw) if raw else None
                     if existing is None:
                         return None, False
+                    if existing.status == "approved":
+                        return existing, False
                     if existing.status != "failed" and not force_reprocess:
                         return existing, False
 
@@ -968,8 +920,8 @@ class PostgresEventRepository(EventRepository):
                         UPDATE events
                         SET status = 'processing',
                             next_retry_at = NULL,
-                            lease_expires_at = NULL,
-                            worker_id = NULL,
+                            lease_expires_at = %s,
+                            worker_id = %s,
                             dlq_reason = NULL,
                             error_msg = NULL,
                             approved_by = NULL,
@@ -985,7 +937,7 @@ class PostgresEventRepository(EventRepository):
                         WHERE event_id = %s AND workspace_id = %s
                         RETURNING *
                         """,
-                        (now, event_id, workspace_id),
+                        (expires, token, now, event_id, workspace_id),
                     )
                     row = cur.fetchone()
                     self._append_audit(
@@ -1097,6 +1049,7 @@ class PostgresEventRepository(EventRepository):
         provider: str,
         usage: TokenUsage | None = None,
         context_used: ContextUsedSummary | None = None,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1128,7 +1081,7 @@ class PostgresEventRepository(EventRepository):
                             lease_expires_at = NULL,
                             worker_id = NULL,
                             updated_at = %s
-                        WHERE event_id = %s
+                        WHERE event_id = %s AND worker_id = %s AND status = 'processing' AND lease_expires_at > %s
                         RETURNING *
                         """,
                         (
@@ -1146,12 +1099,12 @@ class PostgresEventRepository(EventRepository):
                             context_json,
                             rounded_latency,
                             now,
-                            event_id,
+                            event_id, claim_token, now,
                         ),
                     )
                     row = cur.fetchone()
                     if row is None:
-                        raise EventNotFoundError(f"Event '{event_id}' not found")
+                        raise ClaimLost(event_id)
                     self._append_audit(
                         cur,
                         event_id,
@@ -1182,6 +1135,7 @@ class PostgresEventRepository(EventRepository):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1199,14 +1153,14 @@ class PostgresEventRepository(EventRepository):
                             lease_expires_at = NULL,
                             worker_id = NULL,
                             updated_at = %s
-                        WHERE event_id = %s
+                        WHERE event_id = %s AND worker_id = %s AND status = 'processing' AND lease_expires_at > %s
                         RETURNING *
                         """,
-                        (safe_error, provider, rounded_latency, now, event_id),
+                        (safe_error, provider, rounded_latency, now, event_id, claim_token, now),
                     )
                     row = cur.fetchone()
                     if row is None:
-                        raise EventNotFoundError(f"Event '{event_id}' not found")
+                        raise ClaimLost(event_id)
                     self._append_audit(
                         cur,
                         event_id,
@@ -1225,6 +1179,7 @@ class PostgresEventRepository(EventRepository):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1244,14 +1199,14 @@ class PostgresEventRepository(EventRepository):
                             triage_provider = %s,
                             latency_ms = %s,
                             updated_at = %s
-                        WHERE event_id = %s
+                        WHERE event_id = %s AND worker_id = %s AND status = 'processing' AND lease_expires_at > %s
                         RETURNING *
                         """,
-                        (attempt_count, next_retry_at, safe_error, provider, rounded_latency, now, event_id),
+                        (attempt_count, next_retry_at, safe_error, provider, rounded_latency, now, event_id, claim_token, now),
                     )
                     row = cur.fetchone()
                     if row is None:
-                        raise EventNotFoundError(f"Event '{event_id}' not found")
+                        raise ClaimLost(event_id)
                     self._append_audit(
                         cur,
                         event_id,
@@ -1274,6 +1229,7 @@ class PostgresEventRepository(EventRepository):
         error_msg: str,
         latency_ms: float,
         provider: str,
+        *, claim_token: str,
     ) -> EventResponse:
         now = utc_now_iso()
         rounded_latency = round(latency_ms, 2)
@@ -1295,14 +1251,14 @@ class PostgresEventRepository(EventRepository):
                             triage_provider = %s,
                             latency_ms = %s,
                             updated_at = %s
-                        WHERE event_id = %s
+                        WHERE event_id = %s AND worker_id = %s AND status = 'processing' AND lease_expires_at > %s
                         RETURNING *
                         """,
-                        (attempt_count, safe_reason, safe_error, provider, rounded_latency, now, event_id),
+                        (attempt_count, safe_reason, safe_error, provider, rounded_latency, now, event_id, claim_token, now),
                     )
                     row = cur.fetchone()
                     if row is None:
-                        raise EventNotFoundError(f"Event '{event_id}' not found")
+                        raise ClaimLost(event_id)
                     self._append_audit(
                         cur,
                         event_id,
@@ -1425,6 +1381,8 @@ class PostgresEventRepository(EventRepository):
         final_reply: str | None,
         notes: str | None,
         workspace_id: str = "default",
+        review_version: str | None = None,
+        plan=None,
     ) -> EventResponse:
         now = utc_now_iso()
         with self._pool.connection() as conn:
@@ -1438,6 +1396,8 @@ class PostgresEventRepository(EventRepository):
                     if raw is None:
                         raise EventNotFoundError(f"Event '{event_id}' not found")
                     existing = self._row_to_event(raw)
+                    if review_version and review_version != existing.review_version:
+                        raise InvalidStateTransitionError("Review changed. Reload the current draft.")
                     if existing.status != "needs_approval":
                         raise InvalidStateTransitionError(
                             f"Cannot approve event in status '{existing.status}'; expected 'needs_approval'"
@@ -1471,7 +1431,10 @@ class PostgresEventRepository(EventRepository):
                         details={"reply_edited": edited, "notes": notes},
                         timestamp=now,
                     )
-                    return self._row_to_event(updated)
+                    approved = self._row_to_event(updated)
+                    if plan:
+                        plan(cur.execute, approved)
+                    return approved
 
     def record_notification_result(
         self,
@@ -1513,6 +1476,7 @@ class PostgresEventRepository(EventRepository):
         rejected_by: str,
         reason: str | None,
         workspace_id: str = "default",
+        review_version: str | None = None,
     ) -> EventResponse:
         now = utc_now_iso()
         with self._pool.connection() as conn:
@@ -1526,6 +1490,8 @@ class PostgresEventRepository(EventRepository):
                     if raw is None:
                         raise EventNotFoundError(f"Event '{event_id}' not found")
                     existing = self._row_to_event(raw)
+                    if review_version and review_version != existing.review_version:
+                        raise InvalidStateTransitionError("Review changed. Reload the current draft.")
                     if existing.status not in {"needs_approval", "failed", "dead_letter"}:
                         raise InvalidStateTransitionError(
                             f"Cannot reject event in status '{existing.status}'; "
@@ -1556,111 +1522,8 @@ class PostgresEventRepository(EventRepository):
                     )
                     return self._row_to_event(updated)
 
-    def get_sender_history(
-        self,
-        sender_email: str | None,
-        exclude_event_id: str | None = None,
-        limit: int = 3,
-        workspace_id: str = "default",
-    ) -> SenderHistorySummary:
-        if not sender_email or "@" not in sender_email:
-            return SenderHistorySummary()
-
-        norm_email = sender_email.strip().lower()
-        _, _, raw_domain = norm_email.partition("@")
-        domain = raw_domain.strip().lower()
-        is_corporate = bool(domain) and domain not in GENERIC_PUBLIC_DOMAINS
-        excluded = exclude_event_id or ""
-
-        with self._pool.connection() as conn:
-            with conn.cursor() as cur:
-                if is_corporate:
-                    cur.execute(
-                        """
-                        SELECT event_id, status, intent, priority, subject, body,
-                               triage_decision_json, sender_email, created_at
-                        FROM events
-                        WHERE workspace_id = %s
-                          AND event_id <> %s
-                          AND sender_email IS NOT NULL
-                          AND (
-                              LOWER(sender_email) = %s
-                              OR SPLIT_PART(LOWER(sender_email), '@', 2) = %s
-                          )
-                        ORDER BY created_at DESC, seq DESC
-                        """,
-                        (workspace_id, excluded, norm_email, domain),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        SELECT event_id, status, intent, priority, subject, body,
-                               triage_decision_json, sender_email, created_at
-                        FROM events
-                        WHERE workspace_id = %s
-                          AND event_id <> %s
-                          AND sender_email IS NOT NULL
-                          AND LOWER(sender_email) = %s
-                        ORDER BY created_at DESC, seq DESC
-                        """,
-                        (workspace_id, excluded, norm_email),
-                    )
-                rows = cur.fetchall()
-
-        if not rows:
-            return SenderHistorySummary(corporate_domain=domain if is_corporate else None)
-
-        matched_email = any(str(r["sender_email"]).strip().lower() == norm_email for r in rows)
-        matched_domain = is_corporate and any(
-            str(r["sender_email"]).strip().lower() != norm_email for r in rows
-        )
-        matched_by: Literal["email", "corporate_domain", "email_and_domain"]
-        if matched_email and matched_domain:
-            matched_by = "email_and_domain"
-        elif matched_domain:
-            matched_by = "corporate_domain"
-        else:
-            matched_by = "email"
-
-        previous_intents: list[str] = []
-        seen_intents: set[str] = set()
-        recent_interactions: list[PriorInteractionSummary] = []
-
-        for idx, r in enumerate(rows):
-            intent_val = r["intent"]
-            if intent_val and intent_val not in seen_intents:
-                seen_intents.add(str(intent_val))
-                previous_intents.append(str(intent_val))
-
-            if idx < limit:
-                summary_text = ""
-                if r["triage_decision_json"]:
-                    try:
-                        summary_text = str(json.loads(r["triage_decision_json"]).get("summary") or "")
-                    except (ValueError, TypeError):
-                        summary_text = ""
-                if not summary_text:
-                    summary_text = (r["subject"] or r["body"] or "")[:160]
-                recent_interactions.append(
-                    PriorInteractionSummary(
-                        event_id=str(r["event_id"]),
-                        status=r["status"],
-                        intent=intent_val,
-                        priority=r["priority"],
-                        summary=summary_text[:240],
-                        created_at=str(r["created_at"]),
-                    )
-                )
-
-        return SenderHistorySummary(
-            prior_event_count=len(rows),
-            is_repeat_sender=True,
-            matched_by=matched_by,
-            corporate_domain=domain if is_corporate else None,
-            previous_intents=previous_intents,
-            last_seen_at=str(rows[0]["created_at"]),
-            recent_interactions=recent_interactions,
-        )
+    def get_sender_history(self, sender_email, exclude_event_id=None, limit=3, workspace_id="default"):
+        return self.sender_summary(sender_email, exclude_event_id, limit, workspace_id, GENERIC_PUBLIC_DOMAINS)
 
     def record_feedback_example(
         self,
@@ -1808,7 +1671,7 @@ class PostgresEventRepository(EventRepository):
                                 timestamp=now,
                             )
                             return self._row_to_action_execution(existing), False
-                        if cur_status == "in_progress" and not force:
+                        if cur_status in {"pending","uncertain","in_progress"} and not force:
                             return None, False
                         cur.execute(
                             """
@@ -1884,7 +1747,6 @@ class PostgresEventRepository(EventRepository):
                     SELECT * FROM action_executions
                     WHERE event_id = %s
                       AND workspace_id = %s
-                      AND status IN ('executed', 'dry_run', 'failed')
                     ORDER BY created_at ASC, seq ASC
                     """,
                     (event_id, workspace_id),
@@ -2057,6 +1919,9 @@ class PostgresEventRepository(EventRepository):
         with self._pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
+                    # Serialize the read/compare/write sequence for concurrent reindex requests.
+                    cur.execute("SELECT workspace_id FROM workspaces WHERE workspace_id=%s FOR UPDATE",
+                                (workspace_id,))
                     cur.execute(
                         """
                         SELECT id, source_file, section_title, content_hash
@@ -2339,6 +2204,49 @@ class PostgresEventRepository(EventRepository):
                     )
             conn.commit()
         return deleted
+
+    def prune_non_seed_events(
+        self,
+        workspace_id: str,
+        keep_external_ids: set[str],
+    ) -> int:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    if keep_external_ids:
+                        keep_list = sorted(keep_external_ids)
+                        cur.execute(
+                            """
+                            DELETE FROM events
+                            WHERE workspace_id = %s
+                              AND (external_id IS NULL OR NOT (external_id = ANY(%s)))
+                            """,
+                            (workspace_id, keep_list),
+                        )
+                    else:
+                        cur.execute(
+                            "DELETE FROM events WHERE workspace_id = %s",
+                            (workspace_id,),
+                        )
+                    return int(cur.rowcount or 0)
+
+    def append_audit_entry(
+        self,
+        event_id: str,
+        action: str,
+        actor: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        with self._pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    self._append_audit(
+                        cur,
+                        event_id=event_id,
+                        action=action,
+                        actor=actor,
+                        details=details,
+                    )
 
     def close(self) -> None:
         self._pool.close()

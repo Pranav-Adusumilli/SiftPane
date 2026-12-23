@@ -3,103 +3,68 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SiftPane — Human-in-the-Loop AI Inquiry Triage</title>
-  <meta name="description" content="Human-in-the-loop AI triage for Gmail, website forms, and GitHub. RAG-grounded drafts, zero auto-send, Fernet-encrypted BYOK keys, and isolated workspaces." />
-  <meta property="og:title" content="SiftPane — Human-in-the-Loop AI Inquiry Triage" />
-  <meta property="og:description" content="Turn Gmail, website forms, and GitHub issues into RAG-grounded, approval-gated drafts. Every edit improves future triage." />
+  <title>SiftPane — One inbox for customer inquiries</title>
+  <meta name="description" content="Bring website forms, Gmail and GitHub issues together. Review suggested replies using your own documents before sending." />
+  <meta property="og:title" content="SiftPane — One inbox for customer inquiries" />
+  <meta property="og:description" content="Sort messages, check suggested replies and approve what goes out." />
   <meta property="og:type" content="website" />
-  <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg" />
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/ui/favicon.svg?v=panes-1" />
   <link rel="stylesheet" href="/ui/styles.css" />
+  <script src="/ui/landing.js" defer></script>
 </head>
 <body class="landing-body">
   <header class="landing-nav">
     <div class="landing-nav-inner">
       <a href="/" class="landing-brand">
-        <svg class="brand-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="2" y="2" width="20" height="20" rx="6" fill="#2563EB" />
-          <path d="M7.5 9h9M9 12.5h6M10.5 16h3" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" />
-        </svg>
+        <img class="brand-svg" width="32" height="32" src="/ui/favicon.svg?v=panes-1" alt="">
         <span class="brand-name">SiftPane</span>
       </a>
       <nav class="landing-nav-links" aria-label="Primary">
-        <a href="/app" class="landing-link">Live Sandbox</a>
-        <a href="/app?action=create-workspace" class="btn-cta landing-nav-cta">Create Private Workspace</a>
+        <a href="/app" class="landing-link">Open inbox</a>
+        <a href="/app?action=create-workspace" class="btn-cta landing-nav-cta">Create workspace</a>
       </nav>
     </div>
   </header>
-
   <main class="landing-main">
     <section class="landing-hero">
-      <div class="landing-eyebrow">Event-Driven Triage + Closed-Loop HITL</div>
-      <h1 class="landing-title">Human-in-the-loop AI triage for Gmail, website forms, and GitHub</h1>
-      <p class="landing-subtitle">
-        Deduplicate incoming inquiries, ground reply drafts in your own Markdown docs and sender history, and keep a human strictly in control of every outbound send.
-      </p>
-      <div class="landing-cta-row">
-        <a href="/app" class="btn-cta landing-btn-primary">Try Live Sandbox</a>
-        <a href="/app?action=create-workspace" class="landing-btn-secondary">Create Private Workspace</a>
+      <div>
+        <h1 class="landing-title">One inbox for every inquiry.</h1>
+        <p class="landing-subtitle">Bring website forms, Gmail and GitHub issues together. SiftPane sorts each message and suggests a reply. You decide what goes out.</p>
+        <div class="landing-cta-row">
+          <a href="/app" class="btn-cta landing-btn-primary">Explore the demo →</a>
+          <a href="/app?action=create-workspace" class="landing-btn-secondary">Create a workspace</a>
+        </div>
+      </div>
+      <div class="landing-example" aria-label="Example inquiry and suggested reply">
+        <article>
+          <div class="example-head"><span class="avatar" data-tone="1">ML</span><strong>Maya Lin</strong><span class="badge badge-sales_lead">Sales</span></div>
+          <h2>Custom order for our studio</h2>
+          <p>Hi! We’re opening in three weeks. How long would a custom order take?</p>
+          <div class="example-draft">
+            <strong>Suggested reply</strong>
+            <p>Hi Maya, custom orders usually take two weeks. Could you share the quantity and delivery address so we can confirm a date?</p>
+            <small>Based on your shipping policy</small>
+          </div>
+        </article>
       </div>
     </section>
-
-    <section class="landing-section" aria-label="How It Works">
-      <div class="landing-section-head">
-        <h2>How It Works</h2>
-        <p>Deterministic outbox ingestion, grounded context retrieval, and safe human approval.</p>
-      </div>
+    <section class="landing-section" aria-label="How it works">
       <div class="landing-steps-grid">
         <article class="landing-card">
-          <div class="landing-step-num">1. Ingest</div>
-          <h3>Normalize every inbound channel</h3>
-          <p>
-            Capture messages from read-only Gmail IMAP sync, your website embed widget, inbound email webhooks, and GitHub issues with SHA-256 deduplication and background outbox queues.
-          </p>
+          <div class="landing-step-num">01</div><h3>Connect an inbox or form</h3>
+          <p>Start with a contact button, import Gmail messages or follow GitHub issues. Try a sample in your private workspace first.</p>
         </article>
         <article class="landing-card">
-          <div class="landing-step-num">2. AI Drafts with Your Docs</div>
-          <h3>RAG, sender memory, and spam filter</h3>
-          <p>
-            Enrich every prompt using full-text search across your Markdown playbooks, corporate domain history, and auto-archived spam detection with strict prompt-injection boundaries.
-          </p>
+          <div class="landing-step-num">02</div><h3>Add your answers</h3>
+          <p>Save pricing, policies and common questions. See which documents match each inquiry. Use built-in rules or connect your own AI account.</p>
         </article>
         <article class="landing-card">
-          <div class="landing-step-num">3. Human Approves &amp; Teaches</div>
-          <h3>Zero auto-send. Closed-loop learning.</h3>
-          <p>
-            Non-spam inquiries wait safely in your inbox until approved. Every human edit or rejection is captured as few-shot feedback to refine future replies automatically.
-          </p>
+          <div class="landing-step-num">03</div><h3>Review before sending</h3>
+          <p>Edit the reply, check who will receive it and choose which actions to approve. Simulated actions let you practice without sending anything.</p>
         </article>
-      </div>
-    </section>
-
-    <section class="landing-trust" aria-label="Security and Architecture Guarantees">
-      <div class="landing-trust-item">
-        <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        <div>
-          <strong>Strict HITL Guardrail</strong>
-          <span>Outbound email and escalation actions cannot fire until approved.</span>
-        </div>
-      </div>
-      <div class="landing-trust-item">
-        <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-        <div>
-          <strong>Fernet-Encrypted BYOK Keys</strong>
-          <span>Tenant API keys are encrypted at rest and never exposed in API responses.</span>
-        </div>
-      </div>
-      <div class="landing-trust-item">
-        <svg class="icon" viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-        <div>
-          <strong>1-Line Embeddable Widget</strong>
-          <span>Drop a Shadow-DOM contact widget onto any site routed to your workspace.</span>
-        </div>
       </div>
     </section>
   </main>
-
-  <footer class="landing-footer">
-    <span>SiftPane &middot; Open-source HITL inquiry pipeline built with FastAPI, Pydantic v2, SQLite FTS5 &amp; Neon Postgres</span>
-  </footer>
-
-  <script src="/ui/landing.js"></script>
+  <footer class="landing-footer">SiftPane · Customer inquiries and approvals</footer>
 </body>
 </html>

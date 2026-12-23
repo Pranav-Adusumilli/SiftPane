@@ -281,9 +281,10 @@ def test_outbound_executors_dry_run_hitl_gate_and_strict_idempotency(tmp_path: P
 
         ui_res = client.get("/app")
         assert ui_res.status_code == 200
-        assert "GitHub Issue" in ui_res.text
-        assert "Inbound Email" in ui_res.text
-        assert "Action Executions" in ui_res.text
+        assert 'data-preset="github"' in ui_res.text
+        assert 'data-preset="email"' in ui_res.text
+        assert 'id="detailContainer"' in ui_res.text
+        assert "Delivery results" in client.get("/ui/app.js").text
 
     # 2. Live HTTP path (mocked via httpx.MockTransport) + idempotent replay guard
     repo = SQLiteEventRepository(str(tmp_path / "exec_live.db"))

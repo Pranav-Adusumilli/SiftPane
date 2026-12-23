@@ -9,7 +9,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, computed_field, ConfigDict, Field, field_validator, model_validator
 
 IntentType = Literal["client_project", "support_bug", "partnership", "spam", "other"]
 PriorityType = Literal["low", "medium", "high"]
@@ -24,10 +24,10 @@ EventStatus = Literal[
     "dead_letter",
 ]
 NotificationStatus = Literal["not_sent", "dispatched", "skipped", "failed"]
-ActionExecutionStatus = Literal["executed", "dry_run", "failed"]
-ConnectorType = Literal["github", "gmail", "forms"]
+ActionExecutionStatus = Literal["pending", "in_progress", "executed", "dry_run", "failed", "uncertain"]
+ConnectorType = Literal["github", "gmail", "forms", "resend"]
 
-ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = ("github", "gmail", "forms")
+ALL_CONNECTOR_TYPES: tuple[ConnectorType, ...] = ("github", "gmail", "forms", "resend")
 
 ALL_INTENTS: tuple[IntentType, ...] = (
     "client_project",
@@ -82,9 +82,9 @@ def normalize_body(body: str) -> str:
     return normalized
 
 
-def compute_event_id(source: str, external_id: str | None, body: str) -> tuple[str, str]:
+def compute_event_id(source: str, external_id: str | None, body: str, *, submission=False) -> tuple[str, str]:
     """
-    Compute deterministic SHA-256 event_id from (source, external_id, normalized_body).
+    Stable form submissions and GitHub deliveries use their IDs. Other sources also hash the body.
 
     Uses canonical JSON array framing so field boundaries cannot collide.
     Returns (event_id, normalized_body).
@@ -93,7 +93,8 @@ def compute_event_id(source: str, external_id: str | None, body: str) -> tuple[s
     norm_external_id = (external_id or "").strip()
     norm_body = normalize_body(body)
     canonical = json.dumps(
-        [norm_source, norm_external_id, norm_body],
+        [norm_source, norm_external_id,
+         "" if submission or (norm_source == "github_issue" and norm_external_id.startswith("github:delivery:")) else norm_body],
         separators=(",", ":"),
         ensure_ascii=False,
     )
@@ -212,6 +213,9 @@ class ApproveRequest(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    review_version: str | None = Field(default=None, max_length=64)
+    action_version: str | None = Field(default=None, max_length=64)
+    actions: list[Literal["send_email_reply", "create_github_issue", "notify_slack_webhook", "notify_discord_webhook"]] | None = None
     draft_reply: str | None = Field(default=None, max_length=10000)
     reviewer: str = Field(default="human_reviewer", min_length=1, max_length=120)
     notes: str | None = Field(default=None, max_length=1000)
@@ -227,6 +231,7 @@ class RejectRequest(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    review_version: str | None = Field(default=None, max_length=64)
     reason: str | None = Field(default=None, max_length=1000)
     reviewer: str = Field(default="human_reviewer", min_length=1, max_length=120)
 
@@ -399,6 +404,21 @@ class EventResponse(BaseModel):
     updated_at: str
 
 
+    @computed_field
+    @property
+    def review_version(self) -> str:
+        # Optimistic concurrency token. Authorization is checked separately.
+        value = (self.workspace_id, self.event_id, self.reprocess_count, self.status, self.updated_at)
+        return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
+class IntakeReceipt(BaseModel):
+    """Public form receipt. Never serialize workspace data into this response."""
+
+    event_id: str
+    status: Literal["queued", "accepted"]
+
+
 class ActionExecutionRecord(BaseModel):
     """Idempotent outbound action execution ledger record."""
 
@@ -417,6 +437,10 @@ class EventDetailResponse(BaseModel):
     """Single event with complete lifecycle audit trail and action executions."""
 
     event: EventResponse
+    action_version: str | None = None
+    action_options: list[dict[str, str]] = Field(default_factory=list)
+    queue: dict[str, str | None] = Field(default_factory=dict)
+    thread: list[dict[str, Any]] = Field(default_factory=list)
     audit_logs: list[AuditEntry] = Field(default_factory=list)
     action_executions: list[ActionExecutionRecord] = Field(default_factory=list)
 
@@ -545,6 +569,11 @@ class MetricsResponse(BaseModel):
     avg_cost_per_event_usd: float
     kb_chunk_count: int = 0
     feedback_examples_count: int = 0
+    oldest_waiting_at: str | None = None
+    avg_approval_seconds: float | None = None
+    edited_approvals: int = 0
+    delivery_by_status: dict[str,int] = Field(default_factory=dict)
+    provider_resume_at: str | None = None
     repeat_sender_events_count: int = 0
     worker_status: WorkerStatusInfo
     by_status: dict[str, int]
@@ -845,6 +874,12 @@ class ConnectorStatusItem(BaseModel):
     updated_at: str | None = None
 
 
+class ResendSettings(BaseModel):
+    from_address: str = Field(max_length=200,pattern=r"^[^\s,;<>@]+@[^\s,;<>@]+\.[^\s,;<>@]+$")
+    api_key: str = Field(min_length=1,max_length=512,pattern=r"^\S+$")
+    enabled: bool = False
+
+
 class ConnectorsListResponse(BaseModel):
     """Response for GET /connectors."""
 
@@ -852,6 +887,8 @@ class ConnectorsListResponse(BaseModel):
     sandbox_readonly: bool = False
     actions_dry_run: bool = False
     outbound_email_live: bool = False
+    resend_sender: str | None = None
+    resend_enabled: bool = False
     items: list[ConnectorStatusItem]
 
 
@@ -869,4 +906,4 @@ class ConnectorDeleteResponse(BaseModel):
     """Response for DELETE /connectors/{connector_type}."""
 
     deleted: bool
-    connector_type: Literal["github", "gmail"]
+    connector_type: Literal["github", "gmail", "resend"]
