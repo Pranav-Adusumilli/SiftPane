@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SiftPane — Inquiry inbox</title>
   <link rel="icon" type="image/svg+xml" sizes="any" href="/ui/favicon.svg?v=panes-1" />
   <link rel="stylesheet" href="/ui/styles.css" />
@@ -134,8 +134,8 @@
             <svg class="icon" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
             <span>Refresh</span>
           </button>
-          <button type="button" id="shortcutsOpenBtn" title="Keyboard shortcuts">
-            <kbd>?</kbd>
+          <button type="button" id="shortcutsOpenBtn" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4.5 2.6c-1 .6-1.5 1-1.5 2.4M12 17v.2"/></svg>
           </button>
         </div>
       </header>
@@ -144,7 +144,7 @@
         <div class="sandbox-banner-text">
           <span id="demoCaption">This demo shows sample messages only.</span>
           <button type="button" class="inline-link-btn" id="bannerCreateWsBtn">Create workspace</button>
-          <button type="button" class="inline-link-btn" id="bannerSwitchWsBtn">Switch workspace</button>
+          <button type="button" class="inline-link-btn" id="bannerSwitchWsBtn">Sign in to a workspace</button>
         </div>
         <button type="button" class="btn-sm" id="dismissSandboxBannerBtn" title="Dismiss banner" aria-label="Dismiss banner">&times;</button>
       </div>
@@ -357,7 +357,7 @@
                 <ol class="steps">
                   <li><strong>Get an app password from Google</strong><p>Turn on 2-Step Verification, then <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">create an app password ↗</a> for SiftPane. Use that 16-character code here. Keep your regular Google password private.</p></li>
                   <li><strong>Connect your inbox</strong><p>Enter your address and code. Enable imports and save. SiftPane reads messages without deleting them or marking them as read.</p></li>
-                  <li><strong>Check the connection</strong><p>Test the saved account, then select Import now. New messages appear in your inbox for review. Set up outgoing email separately to send replies.</p></li>
+                  <li><strong>Check the connection</strong><p>Test the saved account, then select Sync now. Background sync pauses while the free server sleeps. Use Sync now to catch up when you return.</p></li>
                 </ol>
                 <fieldset class="setup-fields" data-private>
                   <form id="gmailConnectorForm" autocomplete="off">
@@ -415,7 +415,7 @@
                       <div class="card-action-group">
                         <button type="submit" class="btn-cta btn-sm" id="gmSaveBtn">Save Gmail</button>
                         <button type="button" class="btn-sm" id="gmTestBtn">Test connection</button>
-                        <button type="button" class="btn-sm" id="gmSyncBtn">Import now</button>
+                        <button type="button" class="btn-sm" id="gmSyncBtn">Sync now</button>
                       </div>
                       <button type="button" class="btn-outline-danger btn-sm" id="gmResetBtn">Disconnect</button>
                     </div>
@@ -433,7 +433,7 @@
                 <ol class="steps">
                   <li><strong>Set up a shared secret</strong><p>Enable imports below. Generate a secret and copy it before saving. GitHub uses it to prove each update came from your repository.</p></li>
                   <li><strong>Connect your repository</strong><p>In GitHub, open the repository’s Settings → Webhooks → Add webhook. Paste the URL and secret, select <code>application/json</code> and choose Issues and Issue comments.</p></li>
-                  <li><strong>Check a real delivery</strong><p>Create a test issue in GitHub and check your inbox. The sample button below only checks how SiftPane handles an issue.</p></li>
+                  <li><strong>Check a real delivery</strong><p>Create a test issue in GitHub. If the server was waking up, check Recent Deliveries in GitHub’s webhook settings and redeliver any failed request. A sample issue only tests SiftPane.</p></li>
                 </ol>
                 <fieldset class="setup-fields" data-private>
                   <form id="githubConnectorForm" autocomplete="off">
@@ -488,14 +488,13 @@
               </div>
             </section>
             <section id="setup-sender" class="setup-pane" hidden>
-              <div class="page-head"><div><h1 tabindex="-1">Outgoing email</h1><p>Connect a Resend account to deliver replies after you approve them.</p></div></div>
+              <div class="page-head"><div><h1 tabindex="-1">Outgoing email</h1><p id="senderStatus" role="status">Checking whether live email is available…</p></div></div>
               <div class="card guide">
                 <ol class="steps"><li><strong>Verify your sending address</strong><p>Use an address on a domain you’ve verified in Resend. Create a sending key in Resend and enter it below.</p></li>
-                  <li><strong>Choose when to go live</strong><p>Enable live email and save. Check the recipient and the Live label before approving a reply. Simulated actions never send email.</p></li></ol>
+                  <li id="senderLiveStep" hidden><strong>Choose when to go live</strong><p>Enable live email and save. Check the recipient and the Live label before approving a reply. Simulated actions never send email.</p></li></ol>
                 <p id="senderHost" class="demo-info">The server owner manages the default sender.</p>
                 <div id="senderCard" hidden>
                   <form id="senderForm" class="setup-fields" autocomplete="off">
-                    <p id="senderStatus"></p>
                     <div class="field mt-12">
                       <label for="senderEmail">Verified sender address</label>
                       <input id="senderEmail" type="email" required>
@@ -621,7 +620,7 @@
               </div>
               <div class="card-body">
                 <form id="settingsForm" autocomplete="off">
-                  <p class="demo-info" id="settingsDemo" hidden>Preview your options here. <button type="button" class="inline-link-btn" data-create>Create a private workspace</button> before entering a key.</p>
+                  <p class="demo-info" id="settingsDemo" hidden>Preview supported AI providers here. <button type="button" class="inline-link-btn" data-create>Create a private workspace</button> to connect and test your own key.</p>
                   <div class="choice-bar" role="group" aria-label="Drafting method" id="draftMode">
                     <button type="button" data-mode="local">Standard</button>
                     <button type="button" data-mode="external">AI provider</button>
@@ -658,7 +657,7 @@
                     <div class="field mt-12">
                       <label for="sModel">3. Check the model name</label>
                       <input id="sModel" placeholder="Model name from your provider" />
-                      <small class="helper-hint">Use a model available on your account. Test the connection with a sample inquiry before saving.</small>
+                      <small class="helper-hint" id="providerTestHint">Use a model available on your account. Test the connection with a sample inquiry before saving.</small>
                     </div>
                     <details id="modelAdvanced" class="advanced">
                       <summary>Advanced options</summary>
@@ -748,7 +747,7 @@
                     <button type="button" id="copyReviewerKey" aria-label="Copy reviewer key">Copy</button>
                   </div>
                   <div class="credentials-footer">
-                    <p>Share both privately. Your teammate enters them under <strong>Switch workspace</strong>. Keep your owner key private.</p>
+                    <p>Share both privately. Your teammate chooses <strong>Sign in to a workspace</strong> in the public demo. Keep your owner key private.</p>
                     <button type="button" class="btn-cta" id="dismissReviewerKey">Done</button>
                   </div>
                 </section>
@@ -810,7 +809,7 @@
   <div class="modal-backdrop" id="createWorkspaceModal" hidden>
     <div class="modal-card" role="dialog" aria-label="Create Private Workspace">
       <div class="modal-head">
-        <h3>Create Private Workspace</h3>
+        <h3 id="createWorkspaceTitle">Create private workspace</h3>
         <button type="button" class="btn-sm" id="createWsCloseBtn">Close</button>
       </div>
       <div class="modal-body">
@@ -821,32 +820,33 @@
             <input id="createWsNameInput" name="siftpane_new_ws_name" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Harbor Studio" maxlength="120" required />
           </div>
           <div class="composer-actions actions-end mt-10">
-            <button type="button" id="createWsSwitchOpenBtn">Have a key? Switch</button>
+            <button type="button" id="createWsSwitchOpenBtn">Have a key? Sign in</button>
             <button type="submit" class="btn-cta" id="createWsSubmitBtn">Create Workspace</button>
           </div>
         </form>
 
         <div id="createWsResultBox" hidden>
-          <div class="alert-banner warn mb-10">
-            <strong>Save both the ID and key now.</strong> You’ll need them when you open a new tab. This key is shown only once.
-          </div>
+          <h4 id="createdWorkspaceName" tabindex="-1"></h4>
+          <p>You'll need both when returning from another tab or device. Refreshing this tab keeps you signed in.</p>
           <div class="field">
             <label for="createdWsIdVal">Workspace ID</label>
             <div class="credential-row">
-              <input id="createdWsIdVal" class="mono" autocomplete="off" readonly />
+              <input id="createdWsIdVal" type="password" class="mono" autocomplete="off" readonly data-lpignore="true" data-1p-ignore="true" />
+              <button type="button" id="revealWorkspaceId" aria-controls="createdWsIdVal" hidden>Show</button>
               <button type="button" class="btn-sm" id="copyCreatedWsIdBtn">Copy</button>
             </div>
           </div>
           <div class="field">
-            <label for="createdWsKeyVal">Owner key</label>
+            <label for="createdWsKeyVal">Owner access key</label>
             <div class="credential-row">
               <input id="createdWsKeyVal" type="password" class="mono" readonly autocomplete="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" />
               <button type="button" id="revealOwnerKey" aria-controls="createdWsKeyVal">Show</button>
               <button type="button" class="btn-sm" id="copyCreatedWsKeyBtn">Copy</button>
             </div>
           </div>
+          <p>Save both in a password manager. The owner key gives full access and is shown only once. There’s no self-service recovery if you lose it.</p>
           <div class="composer-actions actions-end mt-10">
-            <button type="button" class="btn-cta" id="enterCreatedWsBtn">I’ve saved my key. Open workspace</button>
+            <button type="button" class="btn-cta" id="enterCreatedWsBtn">I've saved my details. Open inbox →</button>
           </div>
         </div>
       </div>
@@ -855,9 +855,9 @@
 
   <!-- Switch Workspace Modal -->
   <div class="modal-backdrop" id="switchWorkspaceModal" hidden>
-    <div class="modal-card" role="dialog" aria-label="Switch Workspace">
+    <div class="modal-card" role="dialog" aria-labelledby="signInTitle">
       <div class="modal-head">
-        <h3>Switch Workspace</h3>
+        <h3 id="signInTitle">Sign in to a workspace</h3>
         <button type="button" class="btn-sm" id="switchWsCloseBtn">Close</button>
       </div>
       <div class="modal-body">

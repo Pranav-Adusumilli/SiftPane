@@ -22,7 +22,7 @@ Treat these as starting values. Set the model and delivery budgets below the act
 
 Ready workspaces with fewer running jobs go first. Ties rotate by last claim. Each attempt gets a fresh token and can only write while its lease is valid. An upstream 429 pauses the affected workspace's corresponding queue, including new jobs after the last retry. Delivery and model cooldowns are independent. Local budget exhaustion defers the job without spending a provider retry. HTTP admission failures return 429, `Retry-After` in seconds and `X-RateLimit-Scope`. Back off and preserve the same submission ID on retries.
 
-Set `FORWARDED_ALLOW_IPS` to the actual ingress addresses or networks allowed to supply proxy headers. The image defaults to loopback. Without a trusted ingress configuration the IP limit may group proxied users together. Configure request size and connection limits at the ingress as well.
+Keep Uvicorn's `FORWARDED_ALLOW_IPS` at the image's loopback default. Set `TRUSTED_PROXY_CIDRS` to the ingress networks that may supply `X-Forwarded-For` to the application. The limiter follows that chain from right to left. The Render configuration assumes only managed proxies can reach the service from the listed private ranges. Enable `TRUST_EDGE_IP_HEADERS` only where the ingress overwrites or removes visitor-supplied `CF-Connecting-IP` and `True-Client-IP`. Otherwise leave it off. Configure request size and connection limits at the ingress as well.
 
 ## Intake and review
 

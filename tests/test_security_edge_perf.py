@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,11 +34,10 @@ from app.triage import (
 )
 
 
-class SlowCountedLLM(LLMProvider):
-    """Thread-safe counting mock LLM with optional delay for concurrency tests."""
+class CountedLLM(LLMProvider):
+    """Counting provider used after concurrent requests start together."""
 
-    def __init__(self, delay_sec: float = 0.0) -> None:
-        self.delay_sec = delay_sec
+    def __init__(self) -> None:
         self.calls = 0
 
     @property
@@ -46,8 +46,6 @@ class SlowCountedLLM(LLMProvider):
 
     def complete_json(self, system_prompt: str, user_prompt: str) -> str:
         del system_prompt, user_prompt
-        if self.delay_sec:
-            time.sleep(self.delay_sec)
         self.calls += 1
         return json.dumps(
             {
@@ -398,7 +396,8 @@ def test_edge_cases_hashing_json_repair_and_state_transitions(tmp_path: Path) ->
 
 
 def test_concurrent_duplicate_deliveries_and_double_approve(tmp_path: Path) -> None:
-    slow_llm = SlowCountedLLM(delay_sec=0.02)
+    slow_llm = CountedLLM()
+    ready = threading.Barrier(8, timeout=5)
     app = create_app(
         settings=Settings(database_path=str(tmp_path / "conc.db"), async_intake_enabled=False),
         triager=Triager(slow_llm),
@@ -412,6 +411,7 @@ def test_concurrent_duplicate_deliveries_and_double_approve(tmp_path: Path) -> N
 
     with TestClient(app) as client:
         def _send(_i: int) -> dict[str, object]:
+            ready.wait()
             return client.post("/webhooks/intake", json=payload).json()
 
         with ThreadPoolExecutor(max_workers=8) as pool:

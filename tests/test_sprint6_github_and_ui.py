@@ -290,8 +290,10 @@ def test_stage6b_ui_csp_blue_palette_and_widget_bindings(tmp_path: Path) -> None
     assert "--cta-hover: #1d4ed8;" in styles_css
     assert "#1b4332" not in styles_css.lower()
     assert "a.btn-cta" in styles_css
-    assert 'btnBg = "#2563eb"' in widget_js
-    assert 'btnHover = "#1d4ed8"' in widget_js
+    widget_css = (ui_dir / "widget.css").read_text(encoding="utf-8")
+    assert "/widget.css" in widget_js
+    assert "--sp-primary: #2563eb" in widget_css
+    assert "--sp-hover: #1d4ed8" in widget_css
     assert ".status-connected" in styles_css
     assert ".status-configured" in styles_css
     assert ".status-dry_run" in styles_css

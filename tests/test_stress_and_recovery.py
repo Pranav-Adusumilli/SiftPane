@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -33,7 +32,7 @@ class _FlakyTimeoutProvider(LLMProvider):
         raise LLMProviderError("HTTP 503 Upstream Timeout", retryable=True)
 
 
-def test_concurrent_burst_load_3_workspaces_no_sqlite_locks_and_sse_isolation(tmp_path: Path) -> None:
+def test_concurrent_burst_load_3_workspaces_no_sqlite_locks_and_sse_isolation(tmp_path: Path, watch_triage) -> None:
     db_file = tmp_path / "burst.db"
     broadcaster = EventBroadcaster(heartbeat_seconds=0.2)
     settings = Settings(
@@ -45,6 +44,7 @@ def test_concurrent_burst_load_3_workspaces_no_sqlite_locks_and_sse_isolation(tm
         llm_provider="fallback",
     )
     app = create_app(settings=settings, broadcaster=broadcaster, start_worker=True)
+    done = watch_triage(app.state.worker, 25)
 
     with TestClient(app) as client:
         workspaces = []
@@ -75,15 +75,7 @@ def test_concurrent_burst_load_3_workspaces_no_sqlite_locks_and_sse_isolation(tm
         assert all(code == 202 for _, code, _ in submitted)
 
         # Wait cleanly for active background workers to drain all 25 queued jobs
-        deadline = time.monotonic() + 12.0
-        while time.monotonic() < deadline:
-            pending_total = 0
-            for ws in workspaces:
-                m = client.get("/metrics", headers={"X-API-Key": ws["api_key"]}).json()
-                pending_total += m["queue_depth"] + m["processing_count"]
-            if pending_total == 0:
-                break
-            time.sleep(0.05)
+        assert done.wait(12)
 
         total_completed = 0
         for ws in workspaces:
@@ -171,9 +163,12 @@ def test_sse_abrupt_disconnect_pruning_and_reconnect_safety() -> None:
 
     async def _run() -> None:
         received_survivor: list[dict[str, object]] = []
+        ready = asyncio.Barrier(7)
+        disconnect = asyncio.Event()
 
         async def _survivor(sub_id: int) -> None:
             async with broadcaster.subscribe() as queue:
+                await ready.wait()
                 while len(received_survivor) < 3 or sub_id == -1:
                     item = await asyncio.wait_for(queue.get(), timeout=2.0)
                     if item is None:
@@ -185,7 +180,8 @@ def test_sse_abrupt_disconnect_pruning_and_reconnect_safety() -> None:
 
         async def _drop_soon() -> None:
             async with broadcaster.subscribe() as queue:
-                await asyncio.sleep(0.02)
+                await ready.wait()
+                await disconnect.wait()
                 # Abrupt exit / cancellation before any event read
                 del queue
 
@@ -193,10 +189,8 @@ def test_sse_abrupt_disconnect_pruning_and_reconnect_safety() -> None:
         dropper_tasks = [asyncio.create_task(_drop_soon()) for _ in range(3)]
 
         # Wait until all 6 subscribers are registered
-        for _ in range(40):
-            if broadcaster.subscriber_count == 6:
-                break
-            await asyncio.sleep(0.005)
+        await asyncio.wait_for(ready.wait(), 2)
+        assert broadcaster.subscriber_count == 6
 
         # Also inject a stale closed-loop subscriber directly to verify dead-loop pruning
         closed_loop = asyncio.new_event_loop()
@@ -205,8 +199,8 @@ def test_sse_abrupt_disconnect_pruning_and_reconnect_safety() -> None:
         with broadcaster._lock:
             broadcaster._subscribers.add((closed_loop, stale_q))
 
+        disconnect.set()
         await asyncio.gather(*dropper_tasks)
-        await asyncio.sleep(0.02)
 
         # Publishing prunes closed_loop immediately without raising & delivers to the 3 live queues
         broadcaster.publish("event_queued", event_id="evt_1", status="queued", workspace_id="default")

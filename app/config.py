@@ -159,6 +159,8 @@ class Settings:
 
     # Sliding-window rate limiting (zero-Redis)
     rate_limit_enabled: bool = True
+    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128"
+    trust_edge_ip_headers: bool = False
     rate_limit_intake_per_min: int = 30
     rate_limit_workspaces_per_hour: int = 5
 
@@ -265,6 +267,8 @@ class Settings:
             public_sandbox_readonly=_env_bool("PUBLIC_SANDBOX_READONLY", False),
             public_workspace_signup=_env_bool("PUBLIC_WORKSPACE_SIGNUP", False),
             rate_limit_enabled=_env_bool("RATE_LIMIT_ENABLED", True),
+            trusted_proxy_cidrs=os.getenv("TRUSTED_PROXY_CIDRS", cls.trusted_proxy_cidrs),
+            trust_edge_ip_headers=_env_bool("TRUST_EDGE_IP_HEADERS", False),
             rate_limit_intake_per_min=max(1, int(os.getenv("RATE_LIMIT_INTAKE_PER_MIN", "30"))),
             rate_limit_workspaces_per_hour=max(
                 1, int(os.getenv("RATE_LIMIT_WORKSPACES_PER_HOUR", "5"))

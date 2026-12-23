@@ -128,6 +128,7 @@
     formsTab: "widget",
     connectorsData: null,
     sandboxReadonly: false,
+    openSample: false,
     pendingPollTimer: null,
   };
 
@@ -305,8 +306,16 @@
   const STATUS_NAMES = {
     needs_approval: "To review", queued: "Queued", processing: "In progress",
     approved: "Approved", rejected: "Rejected", processed: "Spam", failed: "Failed",
-    dead_letter: "Needs attention", dry_run: "Simulated", executed: "Accepted",
-    uncertain: "Check receipt", pending: "Waiting", in_progress: "In progress"
+    dead_letter: "Needs attention", dry_run: "Simulated", executed: "Sent",
+    uncertain: "Delivery unconfirmed", pending: "Waiting", in_progress: "In progress"
+  };
+  const DELIVERY_NOTES = {
+    dry_run: "No external action occurred.",
+    executed: "The provider accepted the request.",
+    uncertain: "Check the provider before retrying.",
+    failed: "Delivery requires attention.",
+    pending: "Waiting for delivery.",
+    in_progress: "Waiting for the provider."
   };
 
   function providerName(name) {
@@ -315,7 +324,10 @@
   }
 
   function docTitle(name) {
-    const label = String(name || "").replace(/\.md\b/i, "").replaceAll("_", " ").replaceAll("#", " · ");
+    const parts = String(name || "").replace(/\.md\b/i, "").replaceAll("_", " ").split("#")
+      .map(part => part.trim().replace(/\s+/g, " ")).filter(Boolean);
+    const label = parts.filter((part, index) => !index ||
+      part.toLowerCase() !== parts[index-1].toLowerCase()).join(" · ");
     return label.charAt(0).toUpperCase() + label.slice(1);
   }
 
@@ -350,6 +362,9 @@
 
   function applyWorkspaceAccess() {
     const demo = state.sandboxReadonly;
+    $("bannerSwitchWsBtn").textContent = demo ? "Sign in to a workspace" : "Switch workspace";
+    $("signInTitle").textContent = $("bannerSwitchWsBtn").textContent;
+    $("providerTestHint").hidden = demo;
     updateWorkspaceLabel();
     $("appShell").classList.toggle("demo", demo);
     $("sampleExample").hidden = !demo;
@@ -429,7 +444,7 @@
     const role = isReviewer() ? " · Reviewer" : "";
     $("workspaceIndicatorName").textContent = name;
     $("workspaceIndicatorRole").textContent = role;
-    $("workspaceIndicatorBtn").title = name + role + " · Switch workspace";
+    $("workspaceIndicatorBtn").title = name + role + " · " + $("signInTitle").textContent;
   }
 
   function updateWorkspaceUiChrome() {
@@ -479,6 +494,13 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         subject: fields.get("subject"), body: fields.get("body")
       })
     });
+    if (response.status === 429) {
+      const seconds = Number(response.headers.get("Retry-After"));
+      status.textContent = Number.isSafeInteger(seconds) && seconds > 0
+        ? "Please wait " + seconds + (seconds === 1 ? " second" : " seconds") + " before trying again."
+        : "Please wait a moment before trying again.";
+      return;
+    }
     if (response.status === 409) delete form.dataset.submissionId;
     if (!response.ok || !(await response.json()).event_id) throw new Error();
     delete form.dataset.submissionId;
@@ -540,13 +562,11 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     }
     var demoFrame = document.querySelector(".widget-preview-frame");
     if (demoFrame && state.source === "forms" && state.formsTab === "widget") {
-      var demoSrc = activeWs !== "default"
-        ? "/widget/demo?workspace_id=" + encodeURIComponent(activeWs)
-        : "/widget/demo";
+      var demoSrc = "/widget/demo?embedded=1" + (activeWs !== "default"
+        ? "&workspace_id=" + encodeURIComponent(activeWs) : "");
       if (demoFrame.getAttribute("src") !== demoSrc) {
         demoFrame.setAttribute("src", demoSrc);
       }
-
     }
   }
 
@@ -561,6 +581,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
   }
 
   function openCreateWsModal() {
+    $("createWorkspaceTitle").textContent = "Create private workspace";
     $("createWsForm").hidden = false;
     $("createWsResultBox").hidden = true;
     $("createWsNameInput").value = "";
@@ -578,8 +599,11 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("createWorkspaceModal").hidden = true;
     $("createWsNameInput").value = "";
     setKeyVisibility($("createdWsKeyVal"), $("revealOwnerKey"), false);
+    setKeyVisibility($("createdWsIdVal"), $("revealWorkspaceId"), false);
+    $("revealWorkspaceId").hidden = true;
     $("createdWsKeyVal").value = "";
     $("createdWsIdVal").value = "";
+    $("createdWorkspaceName").textContent = "";
   }
 
   function resetSwitchWsInputs() {
@@ -648,6 +672,8 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     updateWorkspaceUiChrome();
     try {
       var params = new URLSearchParams(window.location.search);
+      state.openSample = state.sandboxReadonly && params.get("sample") === "1";
+      if (state.openSample) window.history.replaceState({}, "", window.location.pathname);
       if (params.get("action") === "create-workspace") {
         openCreateWsModal();
         if (window.history && window.history.replaceState) {
@@ -664,13 +690,14 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
   function isReviewer() { return state.workspaceApiKey.startsWith("sp_review_"); }
 
-  function reloadWorkspaceSession(keepView = false) {
+  function reloadWorkspaceSession() {
     clearTimeout(state.searchTimer);
     clearTimeout(refreshTimer);
     refreshTimer = null;
     refreshAgain = false;
     $("kbNewModal").hidden = $("shortcutsModal").hidden = true;
     controls.reset();
+    state.openSample = false;
     state.savedOptions = null;
     state.activeKbFilename = null;
     state.kbDocs = [];
@@ -696,8 +723,8 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("githubConnectorForm").reset();
     $("gmailConnectorForm").reset();
     $("syncGmailBtn").hidden = true;
-    $("senderStatus").textContent = "";
-    const source = keepView && state.view === "widget" ? state.source : "";
+    $("senderStatus").textContent = "Checking whether live email is available…";
+    $("senderLiveStep").hidden = true;
     $("widgetPreviewFrame").removeAttribute("src");
     const preset = document.querySelector("[data-preset].active")?.dataset.preset || "project";
     openSource("");
@@ -740,12 +767,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     if ($("gmTestResultBanner")) $("gmTestResultBanner").hidden = true;
     showEmptyDetail();
     updateWorkspaceUiChrome();
-    if (source) openSource(source);
     connectSse();
     loadHealthStatus();
     loadConnectors();
-    if (keepView) loadEvents();
-    else setView("inbox");
+    setView("inbox");
     loadMetrics();
     if (state.view === "kb") loadKbDocs();
     if (state.view === "dlq") loadDlqTable();
@@ -876,8 +901,9 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     $("senderEnabled").disabled = Boolean(data.actions_dry_run);
     $("senderEmail").value = data.resend_sender || "";
     $("disconnectSender").disabled = !data.resend_sender;
+    $("senderLiveStep").hidden = data.actions_dry_run || data.sandbox_readonly;
     $("senderStatus").textContent = data.actions_dry_run
-      ? "Live sending is turned off for this installation. You can save a sender, but no emails will go out."
+      ? "Simulation only. Live sending is off for this installation. Approving a reply will not send email, even if you save a sender."
       : "Use a verified sender. Saving does not test delivery. Check the provider receipt after approval.";
     state.sandboxReadonly = Boolean(data.sandbox_readonly);
     var map = {};
@@ -1383,7 +1409,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       var isPendingTriage = ev.status === "queued" || ev.status === "processing";
       var statusBadge = isPendingTriage
         ? '<span class="drafting-pill"><span class="drafting-dot"></span>Preparing a draft…</span>'
-        : ev.status !== "needs_approval"
+        : ev.status !== "needs_approval" && !(ev.intent === "spam" && ev.status === "processed")
           ? '<span class="badge badge-neutral">' + escapeHtml(STATUS_NAMES[ev.status] || ev.status) + "</span>"
           : "";
 
@@ -1445,6 +1471,11 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         state.internalNoteText = saved ? saved.note : (ev.review_notes || "");
         if (!same) state.composerTab = "reply";
         renderDetailPane(detail);
+        if (state.openSample && state.view === "inbox" && state.sandboxReadonly && ev.status === "needs_approval") {
+          state.openSample = false;
+          $("appShell").classList.add("reading");
+          $("detailContainer").querySelector(".example-buttons")?.scrollIntoView({block: "nearest"});
+        }
       })
       .catch(function () {
         if (!current()) return;
@@ -1483,6 +1514,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
     var isPendingTriage = ev.status === "queued" || ev.status === "processing";
     var readonly = state.workspaceId === "default" && state.sandboxReadonly;
+    const example = readonly && ev.status === "needs_approval";
     var isNeedsApproval = !readonly && ev.status === "needs_approval";
     var isFailed = ev.status === "failed";
     var isDlq = ev.status === "dead_letter";
@@ -1500,8 +1532,9 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       ? kbChunks.map(function (c) {
           return (
             '<div class="sub-card">' +
-              '<div class="sub-card-head"><span class="mono">' + escapeHtml(docTitle(c.citation)) + '</span><span class="mono tabular">' + "Match " + escapeHtml(c.score) + "</span></div>" +
-              "<div>" + escapeHtml((c.content || "").slice(0, 220)) + "</div>" +
+              '<strong>' + escapeHtml(docTitle(c.citation)) + '</strong>' +
+              '<p class="secondary-text">Relevant passage from your knowledge base</p>' +
+              "<p>" + escapeHtml((c.content || "").slice(0, 220)) + "</p>" +
             "</div>"
           );
         }).join("")
@@ -1530,8 +1563,8 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     var execRows = actionExecs.map(function (ex) {
       return (
         '<div class="sub-card">' +
-          '<div class="sub-card-head"><span class="mono">' + escapeHtml(ex.action_type.replaceAll("_"," ")) + '</span><span class="badge badge-neutral">' + escapeHtml(STATUS_NAMES[ex.status] || ex.status) + "</span></div>" +
-          '<div class="mono audit-meta">' + escapeHtml(ex.execution_key) + (ex.external_ref ? " · " + escapeHtml(ex.external_ref) : "") + "</div>" +
+          '<div class="sub-card-head"><strong>' + escapeHtml(controls.actionName(ex.action_type)) + '</strong><span class="badge badge-neutral">' + escapeHtml(STATUS_NAMES[ex.status] || ex.status) + "</span></div>" +
+          '<p>' + escapeHtml(DELIVERY_NOTES[ex.status] || "") + '</p>' +
         "</div>"
       );
     }).join("");
@@ -1555,9 +1588,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     var replyPlaceholder = isPendingTriage
       ? "Preparing a draft…"
       : "Write a reply…";
+    const suggestion = decision ? '<div class="next-action"><span class="hint-symbol" aria-hidden="true">↳</span><div><strong>Suggested next step</strong><p>' +
+      escapeHtml(nextStep(decision.next_action)) + '</p></div></div>' : "";
 
-    box.innerHTML =
-      alertHtml +
+    const headerHtml = alertHtml +
       // Header
       '<div class="detail-header">' +
         '<div class="detail-sender-block">' +
@@ -1583,11 +1617,13 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
       controls.queue(detail, readonly) +
       (readonly || isReviewer() ? "" : controls.receipts(detail)) +
+      (ev.status === "approved" ? '<p class="decision-note">Approved · Decision saved.' +
+        (actionExecs.length ? "" : " No delivery actions recorded.") + '</p>' : "") +
       (actionExecs.length ? '<section aria-label="Delivery results"><h3>Delivery results</h3>' + execRows + '</section>' : "") +
-      (decision ? '<div class="next-action"><span class="hint-symbol" aria-hidden="true">↳</span><div><strong>Suggested next step</strong><p>' +
-        escapeHtml(nextStep(decision.next_action)) + '</p></div></div>' : "") +
-      (decision ? '<details class="accordion evidence"><summary>How this draft was prepared</summary>' +
+      (example ? "" : suggestion);
+    const evidenceHtml = decision ? '<details class="accordion evidence"><summary>How this draft was prepared</summary>' +
         '<div class="accordion-body">' +
+          (example ? suggestion : "") +
           '<p>Suggested topic and priority help you decide what to review first. Confidence is an estimate, so check the reply before approving.</p>' +
           '<div class="context-strip">' + intentBadgeHtml(ev.intent) +
           '<span>Confidence ' + (ev.confidence == null ? "—" : Math.round(ev.confidence * 100) + "%") + '</span>' +
@@ -1598,9 +1634,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
           '<h3>Matching documents</h3>' + kbListHtml +
           '<h3>Previous messages from this sender or company</h3>' + senderHistHtml +
           '<h3>Related feedback from reviewers</h3>' + fbHtml +
-        "</div></details>" : "") +
+        "</div></details>" : "";
 
       // Reply Composer Card
+    box.innerHTML = headerHtml + (example ? "" : evidenceHtml) +
       '<div class="composer-card">' +
         '<div class="composer-tabs">' +
           '<div class="composer-tab-group">' +
@@ -1617,7 +1654,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
           '<textarea class="composer-textarea" id="composerTextarea" autocomplete="off" aria-label="Reply or internal note" ' + (composerReadonly ? "readonly" : "") + ' placeholder="' + (state.composerTab === "reply" ? replyPlaceholder : "Add internal reviewer note...") + '">' + escapeHtml(activeTextVal) + "</textarea>" +
         "</div>" +
         (isNeedsApproval ? controls.options(detail) : "") +
-        (readonly ? '<div class="sample-footer">Example draft · Nothing will be sent <button type="button" class="inline-link-btn" data-start-demo>Try your own message →</button></div>' : "") +
+        (example ? controls.examplePanel(detail) : "") +
         '<div class="composer-footer"' + (!canReject && !isNeedsApproval ? ' hidden' : '') + '>' +
           '<div class="md-toolbar">' +
             '<button type="button" class="md-btn" data-md="bold" title="Bold">B</button>' +
@@ -1636,17 +1673,25 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       "</div>" +
 
       // Bottom Collapsible Drawer: Audit Trail, Action Executions & Raw JSON
+      (example ? evidenceHtml : "") +
       '<details class="accordion">' +
         "<summary>Activity &amp; technical details</summary>" +
         '<div class="accordion-body">' +
-          '<div class="sub-card"><strong>Actions (' + actionExecs.length + ")</strong></div>" +
-          (execRows || '<div class="sub-card">No actions yet.</div>') +
-          '<pre class="json-pre">' + escapeHtml(decision ? JSON.stringify(decision, null, 2) : "null") + "</pre>" +
+          (example ? controls.exampleActivity(ev.event_id) : "") +
           (auditRows || '<div class="sub-card">No activity yet.</div>') +
+          actionExecs.map(ex => '<div class="sub-card"><strong>' + escapeHtml(controls.actionName(ex.action_type)) +
+            '</strong><div class="mono audit-meta">' + escapeHtml(ex.execution_key) +
+            (ex.external_ref ? " · " + escapeHtml(ex.external_ref) : "") + "</div></div>").join("") +
+          '<pre class="json-pre">' + escapeHtml(decision ? JSON.stringify(decision, null, 2) : "null") + "</pre>" +
         "</div>" +
       "</details>";
 
     controls.bind(detail);
+    if (example) controls.bindExample(detail, () => {
+      if (state.selectedDetail !== detail || !state.sandboxReadonly || state.workspaceId !== "default") return;
+      renderDetailPane(detail);
+      box.querySelector(".example-result, [data-example=approve]")?.focus();
+    });
     box.querySelector("[data-start-demo]")?.addEventListener("click", openCreateWsModal);
     var textarea = $("composerTextarea");
     textarea.addEventListener("input", function () {
@@ -1727,9 +1772,9 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
       if (state.workspaceId !== ev.workspace_id) return;
       state.edits.delete(ev.event_id);
       var actions = data.action_executions || [];
-      var labels = {dry_run: "simulated, nothing sent", executed: "accepted by provider", pending: "pending",
-        in_progress: "sending", failed: "failed", uncertain: "check provider before retrying"};
-      var summary = actions.map(function (a) { return a.action_type + " · " + (labels[a.status] || a.status); });
+      var summary = actions.map(function (a) {
+        return (STATUS_NAMES[a.status] || a.status) + " · " + (DELIVERY_NOTES[a.status] || "");
+      });
       var failed = actions.some(function (a) { return ["failed", "uncertain"].includes(a.status); });
       showToast("Approved. " + (summary.join(" / ") || "No outbound action."), failed ? "warn" : "ok");
       return Promise.all([loadMetrics(), loadEvents()]);
@@ -2591,6 +2636,16 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
 
   function bindEvents() {
     bindSetup();
+    const frame = $("widgetPreviewFrame");
+    const fitPreview = new ResizeObserver(entries => {
+      const height = Math.ceil(entries[0].contentRect.height);
+      if (height) frame.height = String(height);
+    });
+    frame.addEventListener("load", () => {
+      fitPreview.disconnect();
+      const host = frame.contentDocument?.getElementById("siftpane-widget-host");
+      if (host) fitPreview.observe(host);
+    });
     $("senderForm").onsubmit = async function (evt) {
       evt.preventDefault();
       var body = {from_address:$("senderEmail").value.trim(),api_key:$("senderKey").value.trim(),
@@ -2628,6 +2683,7 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) return handleSseFrame();
       setKeyVisibility($("createdWsKeyVal"), $("revealOwnerKey"), false);
+      setKeyVisibility($("createdWsIdVal"), $("revealWorkspaceId"), false);
       setKeyVisibility($("sApiKey"), $("toggleKeyVisBtn"), false);
     });
     // Catch up on other instances' updates and expired snoozes.
@@ -2706,15 +2762,16 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
         if (!validCredential(created.workspace_id) || !validCredential(created.api_key)) {
           throw new Error("Could not confirm workspace creation.");
         }
-        const fromDemo = state.workspaceId === "default";
         saveWorkspaceCredentials(created.workspace_id, created.api_key, created.name);
-        reloadWorkspaceSession(fromDemo);
+        reloadWorkspaceSession();
+        $("createWorkspaceTitle").textContent = "Save your sign-in details";
+        $("createdWorkspaceName").textContent = created.name;
         $("createdWsIdVal").value = created.workspace_id;
         $("createdWsKeyVal").value = created.api_key;
         $("createWsNameInput").value = "";
         $("createWsForm").hidden = true;
         $("createWsResultBox").hidden = false;
-        showToast("Created workspace " + created.name, "ok");
+        $("createdWorkspaceName").focus();
       } catch (err) {
         if (!attempt.signal.aborted) showToast(err.message, "err");
       } finally {
@@ -2723,6 +2780,10 @@ document.getElementById("siftpane-contact-form").addEventListener("submit", asyn
     });
 
     $("copyCreatedWsIdBtn").onclick = () => controls.copyCredential($("createdWsIdVal"), "Workspace ID");
+    $("revealWorkspaceId").onclick = () => {
+      const id = $("createdWsIdVal");
+      setKeyVisibility(id, $("revealWorkspaceId"), id.type === "password");
+    };
     $("copyCreatedWsKeyBtn").onclick = () => controls.copyCredential($("createdWsKeyVal"), "Owner key");
     $("revealOwnerKey").onclick = () => {
       const key = $("createdWsKeyVal");

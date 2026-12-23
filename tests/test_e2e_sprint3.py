@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import json
 import socket
-import time
+import threading
 from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
@@ -450,6 +450,7 @@ def test_gmail_imap_connector_edge_cases_and_socket_resilience(tmp_path: Path) -
 def test_gmail_auto_sync_worker_loop_survives_transient_socket_errors(tmp_path: Path) -> None:
     repo = SQLiteEventRepository(str(tmp_path / "gmail_worker_loop.db"))
     failing_poller = MagicMock()
+    synced = threading.Event()
     calls = 0
 
     def flaky_sync() -> GmailSyncSummary:
@@ -457,6 +458,7 @@ def test_gmail_auto_sync_worker_loop_survives_transient_socket_errors(tmp_path: 
         calls += 1
         if calls == 1:
             raise socket.timeout("transient network blip")
+        synced.set()
         return GmailSyncSummary(fetched=1, queued_or_triaged=1, duplicate_skipped=0, failed=0)
 
     failing_poller.sync_once.side_effect = flaky_sync
@@ -470,9 +472,7 @@ def test_gmail_auto_sync_worker_loop_survives_transient_socket_errors(tmp_path: 
     async def _exercise() -> None:
         await worker.start()
         try:
-            deadline = time.monotonic() + 4.0
-            while calls < 2 and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(synced.wait, 4)
             assert calls >= 2
             assert worker.status_snapshot().status == "running"
         finally:

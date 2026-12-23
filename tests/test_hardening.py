@@ -1,6 +1,7 @@
 """Tests for idle operation, cross-workspace HTTP state and safe provider backoff."""
 
 import asyncio
+import threading
 from datetime import timedelta
 
 import httpx
@@ -27,16 +28,20 @@ def repo(tmp_path):
         database.close()
 
 
-def test_idle_pool_shares_one_read_and_recovers_local_wake(repo, monkeypatch):
+def test_idle_pool_shares_one_read_and_recovers_local_wake(repo, monkeypatch, watch_triage):
     p = make_pipeline(repo)
     worker = TriageWorker(repo, p.triager, concurrency=6, idle_poll_seconds=30)
     p.on_work_queued = worker.notify_new_work
     calls = []
     read = repo.queue_deadlines
+    scanned = threading.Event()
+    done = watch_triage(worker)
 
     def inspect():
         calls.append("read")
-        return read()
+        result = read()
+        scanned.set()
+        return result
 
     monkeypatch.setattr(repo, "queue_deadlines", inspect)
     queries = []
@@ -45,19 +50,12 @@ def test_idle_pool_shares_one_read_and_recovers_local_wake(repo, monkeypatch):
     async def exercise():
         await worker.start(p.delivery)
         try:
-            for _ in range(50):
-                if calls:
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(scanned.wait, 1)
             assert calls == ["read"]
             assert len(queries) == 1 and "delivery_jobs" in queries[0]
             job = p.ingest_event(inquiry())
-            for _ in range(80):
-                if repo.get_event(job.event_id).status == "needs_approval":
-                    return
-                await asyncio.sleep(0.01)
-            pytest.fail("Local work waited for the periodic monitor")
+            assert await asyncio.to_thread(done.wait, 1), "Local work waited for the periodic monitor"
+            assert repo.get_event(job.event_id).status == "needs_approval"
         finally:
             await asyncio.wait_for(p.delivery.stop(), 1)
             await asyncio.wait_for(worker.stop(), 1)
@@ -65,7 +63,7 @@ def test_idle_pool_shares_one_read_and_recovers_local_wake(repo, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_restart_honors_lease_and_retry_deadlines(repo):
+def test_restart_honors_lease_and_retry_deadlines(repo, watch_triage):
     p = make_pipeline(repo)
     worker = TriageWorker(repo, p.triager, concurrency=2, idle_poll_seconds=30)
     a = p.ingest_event(inquiry("abandoned"))
@@ -78,16 +76,14 @@ def test_restart_honors_lease_and_retry_deadlines(repo):
         run("UPDATE events SET lease_expires_at=? WHERE event_id=?", (lease, a.event_id))
         run("UPDATE events SET next_retry_at=? WHERE event_id=?", (retry, b.event_id))
     assert repo.queue_deadlines() == (lease, None)
+    done = watch_triage(worker, 2)
 
     async def exercise():
         await worker.start()
         try:
-            for _ in range(80):
-                if all(repo.get_event(job.event_id).status == "needs_approval" for job in (a, b)):
-                    assert to_utc_iso(utc_now()) >= retry
-                    return
-                await asyncio.sleep(0.01)
-            pytest.fail("Persisted deadlines missed after restart")
+            assert await asyncio.to_thread(done.wait, 1), "Persisted deadlines missed after restart"
+            assert all(repo.get_event(job.event_id).status == "needs_approval" for job in (a, b))
+            assert to_utc_iso(utc_now()) >= retry
         finally:
             await worker.stop()
 
@@ -437,9 +433,11 @@ def test_abandoned_resend_attempt_is_metered_and_cannot_retry_forever(repo):
 
 def test_idle_monitor_wakes_persisted_delivery_without_intake(repo):
     calls = []
+    delivered = threading.Event()
 
     def accept(request):
         calls.append(request.headers["Idempotency-Key"])
+        delivered.set()
         return httpx.Response(200, json={"id": "ok"})
 
     with httpx.Client(transport=httpx.MockTransport(accept)) as client:
@@ -463,11 +461,7 @@ def test_idle_monitor_wakes_persisted_delivery_without_intake(repo):
         async def exercise():
             await worker.start(p.delivery)
             try:
-                for _ in range(80):
-                    if calls:
-                        return
-                    await asyncio.sleep(0.01)
-                pytest.fail("Delivery missed its stored deadline")
+                assert await asyncio.to_thread(delivered.wait, 1), "Delivery missed its stored deadline"
             finally:
                 await p.delivery.stop()
                 await worker.stop()

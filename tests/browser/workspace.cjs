@@ -2,6 +2,83 @@
 const { chromium } = require("playwright-core");
 const assert = require("node:assert/strict");
 
+async function checkPublicSample(p, origin) {
+  const writes = [];
+  const track = request => {
+    if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.method());
+  };
+  p.on("request", track);
+  await p.setViewportSize({width:390, height:844});
+  await p.goto(origin);
+  await p.click(".landing-btn-primary");
+  await p.waitForSelector("[data-example=approve]");
+  assert.ok(await p.evaluate(() =>
+    document.querySelector(".detail-subject").getBoundingClientRect().top >=
+    document.querySelector(".topbar").getBoundingClientRect().bottom &&
+    document.querySelector("[data-example=approve]").getBoundingClientRect().bottom <= innerHeight
+  ));
+  assert.ok(await p.locator("#composerTextarea").evaluate(el =>
+    getComputedStyle(el).resize === "none" && el.scrollHeight <= el.clientHeight + 1));
+  assert.match(await p.innerText(".action-preview"), /Reply by email[\s\S]*Simulation/);
+  const evidence = await p.textContent(".evidence");
+  assert.match(evidence, /Relevant passage from your knowledge base/);
+  assert.doesNotMatch(evidence, /Working together · Working together|Match 0\./i);
+  await p.click("[data-example=approve]");
+  assert.match(await p.innerText(".example-result"), /The reply was simulated. No email was sent./);
+  assert.match(await p.textContent(".example-activity"), /Simulated activity.*Example approved/);
+  await p.click("[data-example=reset]");
+  assert.equal(await p.locator(".example-activity").count(), 0);
+  await p.click("[data-example=reject]");
+  assert.match(await p.textContent(".example-activity"), /Example rejected/);
+  await p.click("[data-start-demo]");
+  await p.waitForSelector("#createWsNameInput");
+  await p.setViewportSize({width:1280, height:720});
+  await p.reload({waitUntil:"domcontentloaded"});
+  await p.waitForSelector("[data-example=approve]");
+  await p.click('[data-view="all"]');
+  const spam = p.locator(".row-badges").filter({hasText:"Spam"});
+  await spam.waitFor();
+  assert.equal(await spam.locator(".badge").count(), 1);
+  p.off("request", track);
+  assert.deepEqual(writes, []);
+}
+
+async function checkHostedWidget(browser, origin) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6500);
+  const server = require("node:http").createServer((req, res) => {
+    if (req.url === "/custom.css") {
+      res.writeHead(200, {"Content-Type":"text/css"});
+      return require("node:fs").createReadStream("app/ui/widget.css").pipe(res);
+    }
+    res.writeHead(200, {
+      "Content-Type":"text/html",
+      "Content-Security-Policy":"default-src 'none'; style-src 'self'; script-src " + origin + "; connect-src " + origin
+    });
+    res.end('<!doctype html><head><script src="' + origin + '/widget.js" data-css-url="/custom.css"></script></head><body></body>');
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    await page.route(origin + "/webhooks/intake", route => route.fulfill({
+      status:429, body:"Busy", headers:{
+        "Access-Control-Allow-Origin":"*", "Access-Control-Expose-Headers":"Retry-After", "Retry-After":"17"
+      }
+    }));
+    await page.goto("http://127.0.0.1:" + server.address().port);
+    await page.click("#spTrigger");
+    assert.equal(await page.locator("#siftpane-widget-host").evaluate(el => getComputedStyle(el).position), "fixed");
+    await page.fill("#spEmail","guest@example.invalid");
+    await page.fill("#spSubject","Availability");
+    await page.fill("#spBody","Can we talk?");
+    await page.click("#spSubmit");
+    await page.getByText(/Please wait 17 seconds/).waitFor();
+    assert.equal(await page.inputValue("#spBody"), "Can we talk?");
+  } finally {
+    await page.close();
+    server.close();
+  }
+}
+
 (async () => {
   const url = new URL(process.argv[2]);
   assert.equal(url.hostname, "127.0.0.1");
@@ -13,6 +90,9 @@ const assert = require("node:assert/strict");
     p.setDefaultTimeout(6500);
     const click = selector => p.locator(selector).click();
     const view = name => click('[data-view="' + name + '"]');
+    await checkPublicSample(p, url.origin);
+    await checkHostedWidget(b, url.origin);
+    console.log("Read-only mobile sample, strict host CSS and throttled contact form passed");
     await p.goto(url.href, {waitUntil:"domcontentloaded"});
     await p.locator(".message-row").first().waitFor();
     // Keep the profile alive when its last tab closes.
@@ -43,7 +123,14 @@ const assert = require("node:assert/strict");
     await p.fill("#createWsNameInput","Harbor studio");
     await click("#createWsSubmitBtn");
     await p.locator("#enterCreatedWsBtn").waitFor();
+    assert.equal(await p.textContent("#createdWorkspaceName"), "Harbor studio");
+    assert.equal(await p.getAttribute("#createdWsIdVal","type"), "password");
     assert.equal(await p.getAttribute("#createdWsKeyVal","type"), "password");
+    await p.evaluate(() => Object.defineProperty(navigator, "clipboard", {configurable:true, value:undefined}));
+    await click("#copyCreatedWsIdBtn");
+    await click("#revealWorkspaceId");
+    assert.equal(await p.getAttribute("#createdWsIdVal","type"), "text");
+    await p.evaluate(() => { delete navigator.clipboard; });
     await click("#revealOwnerKey");
     assert.equal(await p.getAttribute("#createdWsKeyVal","type"), "text");
     const ownerKey = await p.inputValue("#createdWsKeyVal");
@@ -51,7 +138,16 @@ const assert = require("node:assert/strict");
     assert.equal(await p.textContent("#workspaceIndicatorLabel"), "Harbor studio");
     assert.ok(!(await p.inputValue("#createdWsKeyVal")));
     assert.equal(await p.getAttribute("#createdWsKeyVal","type"), "password");
+    assert.equal(await p.getAttribute("#createdWsIdVal","type"), "password");
     assert.equal(await p.inputValue("#createWsNameInput"), "");
+    await p.locator("#viewInbox").waitFor();
+    await view("widget");
+    await click('[data-open-source="sender"]');
+    await p.locator("#senderStatus").filter({hasText:"Simulation only"}).waitFor();
+    assert.ok(await p.isDisabled("#senderEnabled"));
+    assert.ok(await p.isHidden("#senderLiveStep"));
+    await click("#sourcesBack");
+    await click('[data-open-source="forms"]');
     await p.waitForFunction(() => document.querySelector("#widgetPreviewFrame").src.includes("workspace_id="));
     await widget.locator('#spSubmit:enabled').waitFor();
     console.log("Private workspace opened with its own form");
@@ -89,6 +185,11 @@ const assert = require("node:assert/strict");
       assert.equal(req.headers()["x-api-key"], undefined);
       ids.push(req.postDataJSON().external_id);
       if (ids.length === 1) {
+        return route.fulfill({status:429, body:"Busy", headers:{
+          "Access-Control-Allow-Origin":"*", "Access-Control-Expose-Headers":"Retry-After", "Retry-After":"12"
+        }});
+      }
+      if (ids.length === 2) {
         // The server accepted the message, but the client never received the response.
         const result = await route.fetch();
         assert.ok(result.ok());
@@ -101,11 +202,14 @@ const assert = require("node:assert/strict");
     await site.fill("[name=subject]", "New website quote");
     await site.fill("[name=body]", "Please send me a quote for the new website.");
     await site.click("button");
+    await site.getByText(/Please wait 12 seconds/).waitFor();
+    assert.equal(await site.inputValue("[name=subject]"), "New website quote");
+    await site.click("button");
     await site.getByText(/try again/).waitFor();
     await site.click("button");
     await site.getByText(/received your message/).waitFor();
-    assert.equal(ids.length, 2);
-    assert.ok(ids[0] && ids[1] === ids[0]);
+    assert.equal(ids.length, 3);
+    assert.ok(ids[0] && new Set(ids).size === 1);
     await site.close();
     await click("#formsSendTestBtn");
     await view("all");
@@ -117,7 +221,7 @@ const assert = require("node:assert/strict");
     await other.locator(".message-row").first().waitFor();
     assert.equal(await publicCount(),4);
     assert.doesNotMatch(await other.locator("body").innerText(), /Harbor|Website redesign for our new store/);
-    console.log("Three private inquiries, one retry, public demo still has four examples");
+    console.log("Three private inquiries, two retries, public demo still has four examples");
     await view("widget");
     await click('[data-open-source="github"]');
     await click("#ghGenerateSecretBtn");

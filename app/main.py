@@ -112,7 +112,7 @@ from app.models import (
 from app.notifier import ActionNotifier
 from app.pipeline import TriagePipeline
 from app.rag import KnowledgeBaseIndex
-from app.ratelimit import DatabaseRateLimiter, RateLimitRule, extract_client_ip
+from app.ratelimit import DatabaseRateLimiter, RateLimitRule, extract_client_ip, log_denial, proxy_networks
 from app.operations import ClaimLost
 from app.sandbox import PublicDemo, reset_default_sandbox, seed_sandbox_if_empty
 from app.team import team_router, authenticate_reviewer, reviewer_is_active
@@ -668,8 +668,11 @@ def _budget(request: Request, scope: str, key: str, limit: int, seconds: int = 6
         scope, key, RateLimitRule(limit, seconds)
     )
     if not allowed:
-        raise HTTPException(429, detail=f"Rate limit exceeded for {scope}. Retry in {retry}s.",
-                            headers={"Retry-After": str(retry), "X-RateLimit-Scope": scope})
+        # Preserve stored bucket names across deployments.
+        public_scope = {"intake": "ip", "workspace_create": "workspace_create"}.get(scope, "workspace")
+        log_denial(request, public_scope)
+        raise HTTPException(429, detail=f"Rate limit exceeded for {public_scope}. Retry in {retry}s.",
+                            headers={"Retry-After": str(retry), "X-RateLimit-Scope": public_scope})
 
 
 def _rate_limit_intake(request: Request):
@@ -704,6 +707,7 @@ def create_app(
 ) -> FastAPI:
     """Application factory supporting clean dependency injection and worker lifecycle."""
     resolved_settings = settings or Settings.from_env()
+    proxy_networks(resolved_settings.trusted_proxy_cidrs)  # Validate once at startup.
     _configure_logging(resolved_settings.log_level)
     if resolved_settings.app_env == "production":
         if not (resolved_settings.admin_api_key.strip() and resolved_settings.encryption_key.strip()
@@ -1031,19 +1035,21 @@ def create_app(
         else:
             response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        if request.url.path in {"/", "/app"}:
+        if request.url.path in {"/", "/app", "/widget/demo"}:
+            ancestors = "'self'" if request.url.path == "/widget/demo" else "'none'"
             response.headers.setdefault(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'self'; "
                 "style-src 'self'; img-src 'self' data:; "
-                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+                f"object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}",
             )
             response.headers.setdefault("Cache-Control", "no-store")
         if (
-            request.url.path in {"/webhooks/intake", "/widget.js"}
+            request.url.path == "/webhooks/intake"
             or (request.url.path.startswith("/w/") and request.url.path.endswith("/intake"))
         ):
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
+            response.headers["Access-Control-Expose-Headers"] = "Retry-After, X-RateLimit-Scope"
         return response
 
     def _pipeline(request: Request) -> TriagePipeline:
@@ -1160,8 +1166,17 @@ def create_app(
             },
         )
 
+    @fastapi_app.get("/widget.css", include_in_schema=False)
+    def serve_widget_css() -> Response:
+        return Response(
+            content=(UI_DIR / "widget.css").read_text(encoding="utf-8"),
+            media_type="text/css",
+            headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=300"},
+        )
+
     @fastapi_app.get("/widget/demo", response_class=HTMLResponse, include_in_schema=False)
     def serve_widget_demo(
+        embedded: bool = False,
         workspace_id: str | None = Query(
             default=None,
             min_length=3,
@@ -1181,14 +1196,16 @@ def create_app(
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SiftPane Widget Preview</title>
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/ui/favicon.svg?v=panes-1" />
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
-<body class="widget-demo-body">
+<body class="widget-demo-body{' widget-embedded' if embedded else ''}">
   <div class="widget-demo-card">
     <h2>Contact us</h2>
-    <p>Open the Contact button to see what visitors will see.</p>
+    <p>Choose Contact to see how visitors can send an inquiry from your website.</p>
+    <p>{'Preview only. Nothing will be sent.' if preview_only else 'Submitting this form adds a test inquiry to your inbox.'}</p>
   </div>
-  <script src="/widget.js" data-endpoint="{endpoint}" data-preview="{str(preview_only).lower()}"></script>
+  <script src="/widget.js" data-endpoint="{endpoint}" data-preview="{str(preview_only).lower()}" data-embedded="{str(embedded).lower()}"></script>
 </body>
 </html>"""
         return HTMLResponse(content=demo_html)

@@ -2,9 +2,11 @@
 function createReviewControls(api, toast, escape, current, refresh, workspace) {
   const $ = id => document.getElementById(id);
   const choices = new Map();
+  const examples = new Map();
   const names = {send_email_reply:"Reply by email", create_github_issue:"Create GitHub issue",
     notify_slack_webhook:"Notify Slack", notify_discord_webhook:"Notify Discord"};
-  function options(detail) {
+  const actionName = action => names[action] || action.replaceAll("_", " ");
+  function options(detail, demo = false) {
     const ev = detail.event;
     const selected = choices.get(ev.event_id);
     if (ev.status !== "needs_approval") return "";
@@ -13,10 +15,53 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
       const destination = item.mode === "simulation" && item.action === "send_email_reply"
         ? item.destination.replace(/^Simulation → /, "") : item.destination;
       return '<label><input type="checkbox" data-action="' + escape(item.action) + '"' +
-        (checked ? " checked" : "") + '><span>' + escape(names[item.action] || item.action) + " · " +
-        escape(destination) + '</span><strong>' + (item.mode === "live" ? "Live" : "Simulation") +
+        (checked ? " checked" : "") + '><span>' + escape(actionName(item.action)) + " · " +
+        escape(destination) + '</span><strong class="badge badge-neutral">' + (!demo && item.mode === "live" ? "Live" : "Simulation") +
         '</strong></label>';
-    }).join("") + '<small>Only checked actions will run. Simulations send nothing.</small></div>';
+    }).join("") + '<small>' + (demo ? 'Nothing will be sent in this demo.' :
+      'Only checked actions will run. Simulations send nothing.') + '</small></div>';
+  }
+
+  function examplePanel(detail) {
+    const result = examples.get(detail.event.event_id);
+    if (result) {
+      return '<div class="example-result" tabindex="-1" role="status"><strong>' + result.title +
+        '</strong><p>' + result.message + '</p><div class="composer-actions">' +
+        '<button type="button" data-example="reset">Reset example</button>' +
+        '<button type="button" class="btn-cta" data-start-demo>Try your own inquiry →</button></div></div>';
+    }
+    return options(detail, true) + '<div class="composer-footer example-buttons">' +
+      '<button type="button" data-example="reject">Reject</button>' +
+      '<button type="button" class="btn-cta" data-example="approve">Approve example</button></div>';
+  }
+
+  // Local product walkthrough. Never invoke the real review or delivery handlers.
+  function bindExample(detail, redraw) {
+    const id = detail.event.event_id;
+    document.querySelectorAll("#detailContainer [data-example]").forEach(button => {
+      button.onclick = () => {
+        const decision = button.dataset.example;
+        if (decision === "reset") {
+          choices.delete(id);
+          examples.delete(id);
+        } else {
+          const approved = decision === "approve";
+          const actions = approved ? selectedActions() : [];
+          const message = !approved ? "The draft was rejected. Nothing was sent."
+            : !actions.length ? "No actions were selected. Nothing was sent."
+            : actions.includes("send_email_reply") ? "The reply was simulated. No email was sent."
+            : "The selected actions were simulated. Nothing was sent.";
+          examples.set(id, {title: approved ? "✓ Example approved" : "Example rejected", message});
+        }
+        redraw();
+      };
+    });
+  }
+
+  function exampleActivity(id) {
+    const result = examples.get(id);
+    return result ? '<div class="sub-card example-activity"><strong>Simulated activity · ' +
+      result.title + '</strong><p>' + result.message + '</p></div>' : "";
   }
 
   function selectedActions() {
@@ -50,8 +95,8 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
 
   function receipts(detail) {
     return (detail.action_executions || []).filter(r => r.status === "uncertain").map(r =>
-      '<form class="queue-form reconcile"><strong>Verify ' + escape(r.action_type) +
-      ' with the provider first.</strong><input type="hidden" name="action" value="' + escape(r.action_type) + '">' +
+      '<form class="queue-form reconcile"><strong>' + escape(actionName(r.action_type)) +
+      ' · Verify with the provider first.</strong><input type="hidden" name="action" value="' + escape(r.action_type) + '">' +
       '<input required name="reference" aria-label="Provider reference" placeholder="Provider reference" maxlength="240">' +
       '<select name="accepted" required aria-label="Verified outcome"><option value="">Choose verified outcome</option>' +
       '<option value="yes">Accepted</option><option value="no">Failed</option></select>' +
@@ -117,6 +162,7 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
       toast(label + " copied.", "ok");
     } catch {
       if (!field.value) return;
+      if (field.id === "createdWsIdVal") $("revealWorkspaceId").hidden = false;
       field.focus();
       field.select();
       toast("Clipboard unavailable. Select Show if needed, then copy the value manually.", "warn");
@@ -204,8 +250,10 @@ function createReviewControls(api, toast, escape, current, refresh, workspace) {
     } catch (error) { toast(error.message,"err"); }
     finally { $("createReviewerKey").disabled = false; }
   };
-  return {options,selectedActions,queue,bind,receipts,loadTeam,clearReviewerKey,copyCredential,reset(){
+  return {options,actionName,selectedActions,queue,bind,receipts,examplePanel,bindExample,exampleActivity,
+    loadTeam,clearReviewerKey,copyCredential,reset(){
     choices.clear();
+    examples.clear();
     clearReviewerKey();
     $("reviewerName").value = "";
     $("reviewerCount").textContent = "";

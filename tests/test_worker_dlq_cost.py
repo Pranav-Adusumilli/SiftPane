@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -123,7 +122,7 @@ def test_async_intake_202_and_duplicate_200_and_sync_override(tmp_path: Path) ->
         assert metrics["worker_status"]["status"] == "stopped"
 
 
-def test_background_worker_claims_queued_jobs_to_completion(tmp_path: Path) -> None:
+def test_background_worker_claims_queued_jobs_to_completion(tmp_path: Path, watch_triage) -> None:
     app = create_app(
         settings=Settings(
             database_path=str(tmp_path / "bg_worker.db"),
@@ -136,6 +135,7 @@ def test_background_worker_claims_queued_jobs_to_completion(tmp_path: Path) -> N
     )
 
     with TestClient(app) as client:
+        done = watch_triage(app.state.worker, 2)
         r1 = client.post(
             "/webhooks/intake",
             json={
@@ -157,13 +157,7 @@ def test_background_worker_claims_queued_jobs_to_completion(tmp_path: Path) -> N
         id1 = r1.json()["event_id"]
         id2 = r2.json()["event_id"]
 
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            m = client.get("/metrics").json()
-            if m["queue_depth"] == 0 and m["processing_count"] == 0:
-                break
-            time.sleep(0.05)
-
+        assert done.wait(3)
         m_final = client.get("/metrics").json()
         assert m_final["queue_depth"] == 0
         assert m_final["processing_count"] == 0

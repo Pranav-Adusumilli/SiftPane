@@ -47,11 +47,11 @@ def test_landing_page_app_route_and_strict_csp(tmp_path: Path) -> None:
         assert "'unsafe-inline'" not in csp
 
         html = land_res.text
-        assert "One inbox for every inquiry." in html
+        assert "Turn incoming messages into replies ready for approval." in html
         assert 'href="/app"' in html
-        assert "Explore the demo" in html
+        assert 'href="/app?sample=1"' in html and "Review a sample reply" in html
         assert 'href="/app?action=create-workspace"' in html
-        assert "Create a workspace" in html
+        assert "Create workspace" in html
         assert "Connect an inbox or form" in html
         assert "Add your answers" in html
         assert "Review before sending" in html
@@ -525,9 +525,7 @@ def test_stateless_db_backed_kb_docs_survive_disk_wipe_and_stay_isolated(tmp_pat
         assert docs_res.json()["total"] == 3
 
 
-def test_livez_health_resilience_and_worker_event_wakeup(tmp_path: Path, monkeypatch) -> None:
-    import time
-
+def test_livez_health_resilience_and_worker_event_wakeup(tmp_path: Path, monkeypatch, watch_triage) -> None:
     # 1. Worker with long 60s idle poll still wakes immediately on intake via notify_new_work()
     app = create_app(
         settings=_sprint4_settings(
@@ -543,6 +541,7 @@ def test_livez_health_resilience_and_worker_event_wakeup(tmp_path: Path, monkeyp
     with TestClient(app) as client:
         assert client.get("/livez").json() == {"status": "ok", "app": "SiftPane"}
 
+        done = watch_triage(app.state.worker)
         queued = client.post(
             "/webhooks/intake",
             json={
@@ -557,15 +556,8 @@ def test_livez_health_resilience_and_worker_event_wakeup(tmp_path: Path, monkeyp
         assert queued.status_code == 202
         ev_id = queued.json()["event_id"]
 
-        deadline = time.monotonic() + 3.0
-        final_status = "queued"
-        while time.monotonic() < deadline:
-            res = client.get(f"/events/{ev_id}")
-            final_status = res.json()["event"]["status"]
-            if final_status == "needs_approval":
-                break
-            time.sleep(0.05)
-        assert final_status == "needs_approval"
+        assert done.wait(3)
+        assert client.get(f"/events/{ev_id}").json()["event"]["status"] == "needs_approval"
 
         # 2. Simulate transient DB exception: /livez stays 200 ok, /health degrades cleanly (no 500)
         def _boom() -> dict[str, str]:

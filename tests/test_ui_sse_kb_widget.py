@@ -79,7 +79,7 @@ def test_static_ui_assets_widget_csp_and_scoped_cors(tmp_path: Path) -> None:
         assert widget_res.headers["access-control-allow-origin"] == "*"
         assert "attachShadow" in widget_res.text
         assert "siftpane-widget-host" in widget_res.text
-        assert "#2563eb" in widget_res.text
+        assert "#2563eb" in client.get("/widget.css").text
 
         demo_res = client.get("/widget/demo")
         assert demo_res.status_code == 200
@@ -349,7 +349,19 @@ def test_sse_broadcaster_and_realtime_stream_events(tmp_path: Path) -> None:
 
     # 6. End-to-end HTTP SSE streaming over ASGI transport
     async def _check_sse_stream() -> tuple[int, str, str]:
-        http_broadcaster = EventBroadcaster(heartbeat_seconds=0.05)
+        connected = asyncio.Event()
+        queued = asyncio.Event()
+
+        class ObservedStream(EventBroadcaster):
+            async def sse_stream(self, **kwargs):
+                async for frame in super().sse_stream(**kwargs):
+                    yield frame
+                    if ": connected" in frame:
+                        connected.set()
+                    if "event: event_queued" in frame:
+                        queued.set()
+
+        http_broadcaster = ObservedStream(heartbeat_seconds=0.05)
         stream_app = create_app(
             settings=_phase_a_settings(tmp_path / "sse_http", async_intake_enabled=True),
             broadcaster=http_broadcaster,
@@ -357,10 +369,7 @@ def test_sse_broadcaster_and_realtime_stream_events(tmp_path: Path) -> None:
         )
 
         async def _drive_and_close() -> None:
-            for _ in range(100):
-                if http_broadcaster.subscriber_count >= 1:
-                    break
-                await asyncio.sleep(0.01)
+            await asyncio.wait_for(connected.wait(), 1)
             stream_app.state.pipeline.ingest_event(
                 IntakeEventRequest(
                     source="embed_widget",
@@ -369,7 +378,7 @@ def test_sse_broadcaster_and_realtime_stream_events(tmp_path: Path) -> None:
                 ),
                 async_mode=True,
             )
-            await asyncio.sleep(0.08)
+            await asyncio.wait_for(queued.wait(), 1)
             http_broadcaster.shutdown()
 
         driver = asyncio.create_task(_drive_and_close())

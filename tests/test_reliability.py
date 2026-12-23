@@ -512,7 +512,7 @@ def test_shared_workspace_http_limit(tmp_path):
         assert client.post("/w/default/intake", json=inquiry().model_dump()).status_code == 202
         denied = client.post("/w/default/intake", json=inquiry("second").model_dump())
         assert denied.status_code == 429 and 0 < int(denied.headers["Retry-After"]) <= 60
-        assert denied.headers["X-RateLimit-Scope"] == "workspace-intake"
+        assert denied.headers["X-RateLimit-Scope"] == "workspace"
     repo.close()
 
 
