@@ -83,5 +83,7 @@ jobs:
           docker build -t siftpane-ci .
           docker run -d --rm --name siftpane-smoke -e LLM_PROVIDER=fallback -e ACTIONS_DRY_RUN=true -p 127.0.0.1:8000:8000 siftpane-ci
           trap 'docker stop siftpane-smoke' EXIT
-          curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          # Docker can reset connections before Uvicorn is listening inside the container.
+          curl --fail --silent --show-error --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:8000/health || { docker logs siftpane-smoke; exit 1; }
           curl --fail http://127.0.0.1:8000/ui/review.js > /dev/null
